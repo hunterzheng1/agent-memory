@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""Local resident embedding service for Agent Memory semantic retrieval.
+
+Why this exists
+---------------
+Loading a sentence-transformers model costs far more than using it. Measured on
+this machine (RTX 4070, Qwen3-Embedding-0.6B):
+
+    import torch + sentence_transformers   ~12.7s
+    model load (1.2GB)                      ~4.0s
+    encode one query                        ~0.11s
+    vector search (k=50)                    ~0.03s
+
+So ~99% of a cold query is process startup, not work. A resident process keeps
+the model in memory and answers in ~0.2s end to end.
+
+Design contract
+---------------
+This service is a **pure accelerator, never a dependency**:
+
+* Clients must fall back to in-process embedding when the service is absent,
+  slow, or returns anything unexpected.
+* Nothing here owns durable state. The vector store and SQLite ledger stay the
+  source of truth, and are only touched by agent_memory_zvec_index.py.
+* A stale/partial socket file is never trusted: the client always verifies with
+  a real request before relying on it.
+
+Transport is a newline-delimited JSON request/response over a local socket.
+On Windows AF_UNIX is available (Win10 1803+); we fall back to TCP loopback on
+older builds so the service still works rather than silently disappearing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+PROTOCOL_VERSION = 1
+# A single request is small; refuse to buffer anything absurd so a broken or
+# hostile peer cannot make the daemon allocate without bound.
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
+MAX_TEXTS_PER_REQUEST = 512
+MAX_TEXT_CHARS = 100_000
+
+DEFAULT_IDLE_TIMEOUT_SECONDS = 1800
+DEFAULT_MAX_REQUESTS = 0  # 0 = unlimited
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(message: str) -> None:
+    """Structured, content-free logging.
+
+    Never log query text or document text: the memory vault is private and these
+    logs live outside the vault's own privacy boundary.
+    """
+
+    print(f"{_utc_now()} {message}", flush=True)
+
+
+class EmbeddingBackend:
+    """Owns the loaded model and turns text into normalised vectors."""
+
+    def __init__(self, model: str, device: str, embedding_dim: int, require_local: bool) -> None:
+        self.model_name = model
+        self.device = device
+        self.embedding_dim = embedding_dim
+        self.require_local = require_local
+        self._model: Any | None = None
+        self._lock = threading.Lock()
+        self._effective_device = "unloaded"
+
+    def load(self) -> None:
+        with self._lock:
+            if self._model is not None:
+                return
+            started = time.monotonic()
+            try:
+                import numpy  # noqa: F401  (fail fast with a clear message)
+                from sentence_transformers import SentenceTransformer
+            except ImportError as exc:
+                raise RuntimeError(f"embedding_dependencies_missing: {exc}") from exc
+
+            kwargs: dict[str, object] = {"device": self.device}
+            if self.require_local:
+                model_path = Path(self.model_name).expanduser().resolve()
+                if not model_path.is_dir():
+                    raise RuntimeError(f"managed_local_model_missing path={model_path}")
+                kwargs["local_files_only"] = True
+            try:
+                self._model = SentenceTransformer(self.model_name, **kwargs)
+            except Exception as exc:  # noqa: BLE001 - surface load failure verbatim
+                detail = re.sub(r"\s+", " ", str(exc)).strip()[:500]
+                raise RuntimeError(f"embedding_model_load_failed detail={detail}") from exc
+
+            # Record what we actually got. If CUDA was requested but unavailable,
+            # sentence-transformers silently degrades to CPU; surfacing that is
+            # the difference between "slow but working" and a silent 70x cliff.
+            actual = getattr(self._model, "device", None)
+            self._effective_device = str(actual) if actual is not None else self.device
+            _log(
+                "model_loaded "
+                f"device_requested={self.device} device_effective={self._effective_device} "
+                f"dim={self.embedding_dim} elapsed_ms={int((time.monotonic() - started) * 1000)}"
+            )
+
+    def _normalise(self, raw: Any, expected: int) -> list[list[float]]:
+        import numpy as np
+
+        array = np.asarray(raw, dtype="float32")
+        if array.ndim == 1:
+            array = array.reshape(1, -1)
+        if array.ndim != 2:
+            raise RuntimeError(f"bad_vector_shape shape={array.shape}")
+        if array.shape[0] != expected:
+            raise RuntimeError(f"embedding_count_mismatch expected={expected} actual={array.shape[0]}")
+        if array.shape[1] != self.embedding_dim:
+            raise RuntimeError(
+                f"embedding_dim_mismatch expected={self.embedding_dim} actual={array.shape[1]}"
+            )
+        norms = np.linalg.norm(array, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        array = array / norms
+        return array.tolist()
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.load()
+        model = self._model
+        assert model is not None
+        # encode_document applies the model's configured document prompt (empty
+        # for Qwen3-Embedding), keeping the asymmetry with queries intact.
+        if hasattr(model, "encode_document"):
+            raw = model.encode_document(texts, show_progress_bar=False)
+        else:
+            raw = model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
+        return self._normalise(raw, len(texts))
+
+    def embed_query(self, query: str) -> list[float]:
+        self.load()
+        model = self._model
+        assert model is not None
+        # encode_query injects the model's built-in instruction prefix. For
+        # Qwen3-Embedding that prefix is worth ~3 hit@1 points out of 30 on the
+        # local benchmark, so it must not be bypassed with a bare encode().
+        if hasattr(model, "encode_query"):
+            raw = model.encode_query(query, show_progress_bar=False)
+        else:
+            raw = model.encode([query], normalize_embeddings=True, show_progress_bar=False)
+        return self._normalise(raw, 1)[0]
+
+
+def _recv_line(conn: socket.socket) -> bytes | None:
+    buffer = bytearray()
+    while True:
+        try:
+            chunk = conn.recv(65536)
+        except (ConnectionResetError, OSError):
+            return None
+        if not chunk:
+            return None if not buffer else bytes(buffer)
+        buffer.extend(chunk)
+        if len(buffer) > MAX_REQUEST_BYTES:
+            raise ValueError("request_too_large")
+        if b"\n" in chunk:
+            return bytes(buffer).split(b"\n", 1)[0]
+        if b"\n" in buffer:
+            return bytes(buffer).split(b"\n", 1)[0]
+
+
+def handle_request(backend: EmbeddingBackend, request: dict[str, Any]) -> dict[str, Any]:
+    op = request.get("op")
+
+    if op == "ping":
+        return {
+            "ok": True,
+            "protocol": PROTOCOL_VERSION,
+            "model": backend.model_name,
+            "device": backend._effective_device,
+            "dim": backend.embedding_dim,
+            "loaded": backend._model is not None,
+        }
+
+    if op == "stats":
+        return {
+            "ok": True,
+            "protocol": PROTOCOL_VERSION,
+            "model": backend.model_name,
+            "device": backend._effective_device,
+            "dim": backend.embedding_dim,
+            "loaded": backend._model is not None,
+        }
+
+    if op == "embed_query":
+        query = request.get("query")
+        if not isinstance(query, str) or not query.strip():
+            return {"ok": False, "error": "query_missing"}
+        if len(query) > MAX_TEXT_CHARS:
+            return {"ok": False, "error": "query_too_long"}
+        vector = backend.embed_query(query)
+        return {"ok": True, "vector": vector, "dim": len(vector)}
+
+    if op == "embed_documents":
+        texts = request.get("texts")
+        if not isinstance(texts, list) or not texts:
+            return {"ok": False, "error": "texts_missing"}
+        if len(texts) > MAX_TEXTS_PER_REQUEST:
+            return {"ok": False, "error": "too_many_texts"}
+        if not all(isinstance(item, str) for item in texts):
+            return {"ok": False, "error": "texts_must_be_strings"}
+        if any(len(item) > MAX_TEXT_CHARS for item in texts):
+            return {"ok": False, "error": "text_too_long"}
+        vectors = backend.embed_documents(texts)
+        return {"ok": True, "vectors": vectors, "dim": len(vectors[0]) if vectors else 0}
+
+    if op == "shutdown":
+        return {"ok": True, "shutdown": True}
+
+    return {"ok": False, "error": "unknown_op"}
+
+
+def serve(
+    backend: EmbeddingBackend,
+    endpoint: Path,
+    idle_timeout: float,
+    max_requests: int,
+    use_tcp: bool,
+) -> int:
+    backend.load()  # fail fast: a daemon that cannot load its model is useless
+
+    if endpoint.exists():
+        endpoint.unlink()
+
+    # Windows CPython ships without AF_UNIX (observed on 3.14: attribute absent),
+    # so probe the capability instead of assuming it. Falling back to TCP
+    # loopback keeps one code path rather than failing the whole service.
+    if not use_tcp and not hasattr(socket, "AF_UNIX"):
+        use_tcp = True
+        _log("af_unix_unavailable_falling_back_to_tcp")
+
+    if use_tcp:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        endpoint.write_text(str(port), encoding="utf-8")
+    else:
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(endpoint))
+
+    server.listen(16)
+    server.settimeout(1.0)
+    _log(f"listening endpoint={endpoint} transport={'tcp' if use_tcp else 'unix'}")
+
+    served = 0
+    last_activity = time.monotonic()
+    try:
+        while True:
+            if idle_timeout and (time.monotonic() - last_activity) > idle_timeout:
+                _log("idle_timeout_exit")
+                break
+            if max_requests and served >= max_requests:
+                _log("max_requests_exit")
+                break
+            try:
+                conn, _addr = server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            last_activity = time.monotonic()
+            with conn:
+                conn.settimeout(120.0)
+                try:
+                    payload = _recv_line(conn)
+                except ValueError:
+                    payload = None
+                if not payload:
+                    continue
+                try:
+                    request = json.loads(payload.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    response = {"ok": False, "error": "invalid_json"}
+                else:
+                    if not isinstance(request, dict):
+                        response = {"ok": False, "error": "request_must_be_object"}
+                    else:
+                        try:
+                            response = handle_request(backend, request)
+                        except Exception as exc:  # noqa: BLE001 - never kill the daemon
+                            detail = re.sub(r"\s+", " ", str(exc)).strip()[:300]
+                            response = {"ok": False, "error": f"handler_failed: {detail}"}
+                served += 1
+                try:
+                    conn.sendall(json.dumps(response).encode("utf-8") + b"\n")
+                except OSError:
+                    pass
+                if response.get("shutdown"):
+                    _log("shutdown_requested")
+                    break
+    finally:
+        server.close()
+        try:
+            if endpoint.exists():
+                endpoint.unlink()
+        except OSError:
+            pass
+        _log(f"stopped served={served}")
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Resident embedding service for Agent Memory.")
+    parser.add_argument("--model", default="", help="Model id or absolute local directory.")
+    parser.add_argument("--device", default="", help="cuda or cpu.")
+    parser.add_argument("--embedding-dim", type=int, default=0)
+    parser.add_argument("--endpoint", default="", help="Socket path (or TCP port file).")
+    parser.add_argument("--require-local-model", action="store_true")
+    parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_SECONDS)
+    parser.add_argument("--max-requests", type=int, default=DEFAULT_MAX_REQUESTS)
+    parser.add_argument("--tcp", action="store_true", help="Use TCP loopback instead of AF_UNIX.")
+    parser.add_argument(
+        "--from-config",
+        action="store_true",
+        help=(
+            "Read model/device/dim/endpoint from the runtime TOML. Used by the "
+            "logon task so a model swap does not require re-registering it, and "
+            "so there is exactly one source of truth for these values."
+        ),
+    )
+    return parser.parse_args()
+
+
+def apply_config_defaults(args: argparse.Namespace) -> argparse.Namespace:
+    """Fill unset options from the runtime configuration."""
+
+    if not args.from_config:
+        missing = [
+            flag
+            for flag, value in (
+                ("--model", args.model),
+                ("--embedding-dim", args.embedding_dim),
+                ("--endpoint", args.endpoint),
+            )
+            if not value
+        ]
+        if missing:
+            raise SystemExit(f"missing required arguments: {', '.join(missing)} (or pass --from-config)")
+        return args
+
+    # Imported lazily: --from-config is the only path that needs the config
+    # loader, and importing it pulls in TOML parsing we do not otherwise need.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from agent_memory_env import env_value
+
+    if not args.model:
+        args.model = env_value("EMBEDDING_MODEL", "")
+    if not args.device:
+        args.device = env_value("EMBEDDING_DEVICE", "cpu") or "cpu"
+    if not args.embedding_dim:
+        raw_dim = env_value("EMBEDDING_DIM", "")
+        args.embedding_dim = int(raw_dim) if str(raw_dim).strip().isdigit() else 0
+    if not args.endpoint:
+        args.endpoint = env_value("EMBED_ENDPOINT", "")
+    if not args.require_local_model:
+        args.require_local_model = str(env_value("REQUIRE_LOCAL_MODEL", "false")).strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    missing = [
+        name
+        for name, value in (
+            ("embedding_model", args.model),
+            ("embedding_dim", args.embedding_dim),
+            ("embed_endpoint", args.endpoint),
+        )
+        if not value
+    ]
+    if missing:
+        raise SystemExit(f"config missing required keys: {', '.join(missing)}")
+    return args
+
+
+def main() -> int:
+    args = apply_config_defaults(parse_args())
+    endpoint = Path(args.endpoint).expanduser()
+    endpoint.parent.mkdir(parents=True, exist_ok=True)
+    backend = EmbeddingBackend(
+        args.model, args.device, args.embedding_dim, args.require_local_model
+    )
+    return serve(backend, endpoint, args.idle_timeout, args.max_requests, args.tcp)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

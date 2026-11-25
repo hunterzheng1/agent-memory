@@ -348,30 +348,69 @@ def verify_model_manifest() -> tuple[bool, dict[str, Any]]:
 def verify_dependency_lock() -> tuple[bool, dict[str, Any]]:
     if not DEPENDENCY_LOCK.is_file() or not ZVEC_PYTHON.is_file():
         return False, {"lock": str(DEPENDENCY_LOCK), "python": str(ZVEC_PYTHON), "error": "lock_or_python_missing"}
+    # Local wheel variants carry a PEP 440 local version segment, e.g.
+    # ``torch 2.9.1+cu126`` on a CUDA host vs plain ``2.9.1`` from PyPI. The lock
+    # is shared across platforms, so it pins the public version and an optional
+    # ``local_version`` per package records which variant this host validated.
+    #
+    # The rule is deliberately strict, not lax:
+    #   * public version must match exactly (no "close enough" builds), and
+    #   * if ``local_version`` is declared it must match exactly, and
+    #   * if it is NOT declared, any local variant is rejected — so an
+    #     undeclared GPU/CPU mix-up still fails loudly instead of passing.
     code = """
 import importlib.metadata as metadata
 import json
-import re
 import sys
+
 expected = {}
 for raw in open(sys.argv[1], encoding='utf-8'):
     line = raw.strip()
     if not line or line.startswith('#') or '==' not in line:
         continue
     name, version = line.split('==', 1)
-    expected[name] = version
+    name = name.strip()
+    version = version.strip()
+    local = None
+    # Optional trailing marker: ``torch==2.9.1  # local_version=+cu126``
+    if '# local_version=' in version:
+        version, local = version.split('# local_version=', 1)
+        version = version.strip()
+        local = local.strip()
+    expected[name] = {'version': version, 'local_version': local}
+
 missing = []
 mismatched = []
-for name, version in expected.items():
+local_mismatched = []
+for name, want in expected.items():
     try:
         actual = metadata.version(name)
     except metadata.PackageNotFoundError:
         missing.append(name)
         continue
-    if actual != version:
-        mismatched.append({'name': name, 'expected': version, 'actual': actual})
-print(json.dumps({'expected': len(expected), 'missing': missing, 'mismatched': mismatched}))
-raise SystemExit(0 if not missing and not mismatched else 2)
+    base, _, actual_local = actual.partition('+')
+    if base != want['version']:
+        mismatched.append({'name': name, 'expected': want['version'], 'actual': actual})
+        continue
+    want_local = want['local_version']
+    if want_local is None:
+        if actual_local:
+            local_mismatched.append(
+                {'name': name, 'expected': 'no local variant', 'actual': actual}
+            )
+    else:
+        want_seg = want_local.lstrip('+')
+        if actual_local != want_seg:
+            local_mismatched.append(
+                {'name': name, 'expected': want_seg or 'none', 'actual': actual_local or 'none'}
+            )
+print(json.dumps({
+    'expected': len(expected),
+    'missing': missing,
+    'mismatched': mismatched,
+    'local_mismatched': local_mismatched,
+}))
+raise SystemExit(0 if not missing and not mismatched and not local_mismatched else 2)
 """
     result = run([str(ZVEC_PYTHON), "-c", code, str(DEPENDENCY_LOCK)], 60, offline_env())
     try:
@@ -752,12 +791,16 @@ def repair_derived() -> list[dict[str, Any]]:
     return actions
 
 
-def inspect_vector_store(ledger_indexed: int) -> tuple[dict[str, Any], list[str]]:
+def inspect_vector_store(ledger_chunks: int) -> tuple[dict[str, Any], list[str]]:
     """Read the real Zvec collection and compare it with the ledger.
 
     Returns ``(store_state, problems)``. ``problems`` is empty only when the
-    collection exists, opens, and its document count / vector dimension agree
-    with the SQLite ledger and the configured ``embedding_dim``.
+    collection exists, opens, and its entry count / vector dimension agree with
+    the SQLite chunk ledger and the configured ``embedding_dim``.
+
+    The collection holds one entry per *chunk*, so it must be compared against
+    the chunk ledger, not the document count. Comparing against documents made
+    this check fail permanently (112 docs legitimately expand to 578 chunks).
     """
 
     state: dict[str, Any] = {}
@@ -779,9 +822,9 @@ def inspect_vector_store(ledger_indexed: int) -> tuple[dict[str, Any], list[str]
         problems.append(str(state["error"]))
         return state, problems
     actual_docs = state.get("doc_count")
-    if actual_docs is not None and int(actual_docs) != int(ledger_indexed):
+    if actual_docs is not None and int(actual_docs) != int(ledger_chunks):
         problems.append(
-            f"collection_doc_count_mismatch: store={actual_docs} ledger_indexed={ledger_indexed}"
+            f"collection_chunk_count_mismatch: store={actual_docs} ledger_chunks={ledger_chunks}"
         )
     actual_dim = state.get("embedding_dim")
     if expected_dim and actual_dim is not None and int(actual_dim) != expected_dim:
@@ -1007,7 +1050,10 @@ def collect_checks(allow_dirty_memory: bool = False) -> list[dict[str, Any]]:
             # The ledger alone is not evidence: it can report "111 indexed" while
             # the collection holds zero vectors (exactly what happened on this
             # host). Verify the real store's doc count and dimension too.
-            store_state, store_problems = inspect_vector_store(len(indexed))
+            ledger_chunks = int(
+                conn.execute("SELECT COUNT(*) FROM memory_vector_chunks").fetchone()[0]
+            )
+            store_state, store_problems = inspect_vector_store(ledger_chunks)
             vector_ok = vector_ok and not store_problems
             add(
                 checks,

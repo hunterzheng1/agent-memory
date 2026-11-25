@@ -1,4 +1,7 @@
-# Tested local semantic runtime: macOS, CPython 3.12.
+# Tested local semantic runtime: macOS/Windows, CPython 3.12+.
+# torch is pinned to the public version; `# local_version=` records the wheel
+# variant validated on this host (CUDA cu126). On a CPU-only machine drop that
+# marker and install the plain PyPI build; doctor rejects an undeclared variant.
 # Regenerate intentionally after validating a full offline embedding + Zvec query.
 Jinja2==3.1.6
 MarkupSafe==3.0.3
@@ -34,7 +37,7 @@ shellingham==1.5.4
 sympy==1.14.0
 threadpoolctl==3.6.0
 tokenizers==0.22.2
-torch==2.12.1
+torch==2.9.1  # local_version=+cu126
 tqdm==4.68.4
 transformers==5.13.1
 typer==0.26.8

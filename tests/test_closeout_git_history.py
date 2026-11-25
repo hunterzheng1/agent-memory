@@ -780,8 +780,24 @@ class CloseoutSemanticIndexGateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.module = load_closeout()
 
+    def _isolate_config(self):
+        """Make env_value() consult only os.environ.
+
+        semantic_index_enabled() resolves keys through the module-level
+        env_value(), which also reads the host runtime TOML. On a machine that
+        opted in ([semantic_retrieval] enabled = true) the live config would
+        otherwise leak in and these tests would stop describing the "absent
+        section" case they assert.
+        """
+
+        def only_environ(name: str, default: str = "") -> str:
+            value = self.module.os.environ.get(f"AGENT_MEMORY_{name}")
+            return value if value not in (None, "") else default
+
+        return mock.patch.object(self.module, "env_value", only_environ)
+
     def _enabled(self, env: dict[str, str]) -> bool:
-        with mock.patch.dict("os.environ", env, clear=False):
+        with mock.patch.dict("os.environ", env, clear=False), self._isolate_config():
             for key in ("AGENT_MEMORY_SEMANTIC_ENABLED", "AGENT_MEMORY_VECTOR_AFTER_CLOSEOUT"):
                 if key not in env:
                     self.module.os.environ.pop(key, None)
@@ -810,6 +826,7 @@ class CloseoutSemanticIndexGateTests(unittest.TestCase):
         args = Namespace(skip_zvec=False, dry_run=False, zvec_timeout=10)
         with (
             mock.patch.dict("os.environ", {}, clear=False),
+            self._isolate_config(),
             mock.patch.object(self.module, "run_command") as run_command,
         ):
             self.module.os.environ.pop("AGENT_MEMORY_SEMANTIC_ENABLED", None)

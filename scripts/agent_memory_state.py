@@ -535,7 +535,10 @@ def secure_sqlite_connect(
     # Freshly created files inherit a permissive DACL on Windows. Tighten before
     # the first permission report so a just-created database is never reported as
     # unsafe (that race made the Windows installer's own doctor step fail).
-    if WINDOWS_ACL_SUPPORTED and str(path) not in _WINDOWS_ACL_PRIVATE_CACHE:
+    # Read-only opens skip this by design: they must not mutate anything, and
+    # -wal/-shm are recreated by SQLite on every attach, so hardening them here
+    # can never stick and would cost a PowerShell spawn on every single query.
+    if not read_only and WINDOWS_ACL_SUPPORTED and str(path) not in _WINDOWS_ACL_PRIVATE_CACHE:
         harden_windows_acl(path)
     report = sqlite_permission_report(path)
     # A permissive DACL is repairable, not fatal: tighten it when we are allowed

@@ -47,6 +47,19 @@ def ledger_db(path: Path, indexed_paths: list[str], vault: Path) -> None:
                 "VALUES (?, ?, 'x', 'indexed', '', '2026-11-24T00:00:00+00:00')",
                 (raw, rel),
             )
+            # The collection holds one entry per chunk, not per document, so the
+            # ledger needs chunk rows for a like-for-like comparison. One chunk
+            # per seeded document keeps the fixture's 1 doc == 1 chunk shape.
+            conn.execute(
+                "INSERT INTO memory_vector_chunks"
+                "(chunk_id, path, rel_path, doc_sha256, chunk_sha256, chunk_index, title, "
+                " chunk_text, memory_type, track, project_id, agent_id, app_id, "
+                " verified_at, embedding_model, embedding_dim, indexed_at) "
+                "VALUES (?, ?, ?, 'x', 'x', 0, 'A', 'body', 'project', 'project', "
+                " 'p', 'a', 'Personal', '2026-11-24', 'm', 768, "
+                " '2026-11-24T00:00:00+00:00')",
+                ("chunk-" + rel, raw, rel),
+            )
         conn.commit()
 
 
@@ -80,13 +93,13 @@ class CollectionParityTests(unittest.TestCase):
             self.assertFalse(report["parity_ok"], report)
             self.assertIn("collection_missing_on_disk", report["collection_problems"])
 
-    def test_doc_count_mismatch_fails_parity(self) -> None:
+    def test_chunk_count_mismatch_fails_parity(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as raw:
             root = Path(raw).resolve()
             db = root / "state.sqlite"
             vault = self._vault(root)
             ledger_db(db, [str(vault / "a.md")], vault)
-            # Ledger says 1 indexed, the collection holds 0 vectors.
+            # Ledger records 1 chunk, the collection holds 0 entries.
             store = FakeStore({"exists": True, "doc_count": 0, "embedding_dim": 768, "error": ""})
             conn = sqlite3.connect(db)
             conn.row_factory = sqlite3.Row
@@ -96,7 +109,7 @@ class CollectionParityTests(unittest.TestCase):
                 conn.close()
             self.assertFalse(report["parity_ok"], report)
             joined = " ".join(report["collection_problems"])
-            self.assertIn("collection_doc_count_mismatch", joined)
+            self.assertIn("collection_chunk_count_mismatch", joined)
             self.assertIn("store=0", joined)
 
     def test_dimension_mismatch_fails_parity(self) -> None:
@@ -155,10 +168,11 @@ class CollectionParityTests(unittest.TestCase):
             mock.patch.object(zvec_index, "ZvecStore", return_value=store),
             mock.patch.object(doctor, "EMBEDDING_DIM", "768"),
         ):
+            # store holds 0 entries; ledger claims 5 chunks -> mismatch.
             state, problems = doctor.inspect_vector_store(5)
         self.assertEqual(state["doc_count"], 0)
         joined = " ".join(problems)
-        self.assertIn("collection_doc_count_mismatch", joined)
+        self.assertIn("collection_chunk_count_mismatch", joined)
         self.assertIn("collection_dim_mismatch", joined)
 
 

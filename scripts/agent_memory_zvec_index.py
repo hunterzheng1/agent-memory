@@ -36,6 +36,26 @@ DEFAULT_LOCK_PATH = resolve_config_path(
 DEFAULT_MODEL = env_value("EMBEDDING_MODEL", "google/embeddinggemma-300m")
 DEFAULT_EMBEDDING_DIM = int(env_value("EMBEDDING_DIM", "768"))
 DEFAULT_DEVICE = env_value("EMBEDDING_DEVICE", "cpu")
+# Resident embedding service. Empty/unset disables it, which is the safe default:
+# the in-process path below still works, it is just slower to start.
+DEFAULT_EMBED_ENDPOINT = env_value("EMBED_ENDPOINT", "$HOME/.config/agent-memory/run/embed.sock")
+DEFAULT_EMBED_SERVER = env_value("EMBED_SERVER", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+# Deliberately short: a resident service that cannot answer quickly is worse
+# than no service, because it delays every query before falling back.
+EMBED_SERVER_TIMEOUT = float(env_value("EMBED_SERVER_TIMEOUT", "2.0"))
+# Let clients revive an idle-timed-out or post-reboot daemon. Without this the
+# service would only be "resident" until the first idle period.
+DEFAULT_EMBED_AUTOSTART = env_value("EMBED_AUTOSTART", "true").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 DEFAULT_REQUIRE_LOCAL_MODEL = env_value("REQUIRE_LOCAL_MODEL", "false").strip().lower() in {
     "1",
     "true",
@@ -271,15 +291,25 @@ def build_chunks(sqlite_index: Any, doc: IndexedDoc) -> list[Chunk]:
     return chunks
 
 
-def connect(state_db: Path = STATE_DB) -> sqlite3.Connection:
-    return secure_sqlite_connect(
-        state_db,
-        row_factory=sqlite3.Row,
-        pragmas=(
+def connect(state_db: Path = STATE_DB, *, read_only: bool = False) -> sqlite3.Connection:
+    # ``PRAGMA journal_mode=WAL`` writes the database header, so it cannot run on
+    # a read-only handle (SQLite raises "attempt to write a readonly database").
+    # The mode is a persistent property of the file, so a read-only reader simply
+    # inherits whatever the last writer set; only writers need to assert it.
+    pragmas = (
+        ("PRAGMA foreign_keys=ON", "PRAGMA busy_timeout=10000")
+        if read_only
+        else (
             "PRAGMA journal_mode=WAL",
             "PRAGMA foreign_keys=ON",
             "PRAGMA busy_timeout=10000",
-        ),
+        )
+    )
+    return secure_sqlite_connect(
+        state_db,
+        row_factory=sqlite3.Row,
+        read_only=read_only,
+        pragmas=pragmas,
     )
 
 
@@ -417,6 +447,205 @@ def load_changed_docs(conn: sqlite3.Connection, raw_paths: list[str], vault_root
     return docs, errors
 
 
+class EmbedServerClient:
+    """Thin client for the resident embedding service.
+
+    Every failure mode degrades to ``None`` so the caller falls back to the
+    in-process model. The service is an accelerator, never a hard dependency:
+    if it is down, wedged, or speaking a different protocol, retrieval must
+    still work.
+    """
+
+    def __init__(
+        self,
+        endpoint: Path,
+        expected_model: str,
+        expected_dim: int,
+        timeout: float = EMBED_SERVER_TIMEOUT,
+        autostart: bool = True,
+        device: str = "cpu",
+        require_local_model: bool = False,
+    ) -> None:
+        self.endpoint = Path(endpoint) if not isinstance(endpoint, Path) else endpoint
+        self.expected_model = expected_model
+        self.expected_dim = expected_dim
+        self.timeout = timeout
+        self.autostart = autostart
+        self.device = device
+        self.require_local_model = require_local_model
+        self._verified = False
+        self._disabled = False
+        self._autostart_attempted = False
+
+    def _connect(self) -> Any:
+        import socket
+
+        raw = self.endpoint.read_text(encoding="utf-8").strip() if self.endpoint.is_file() else ""
+        # A TCP fallback writes a bare port number; AF_UNIX uses the path itself.
+        if raw.isdigit():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout)
+            sock.connect(("127.0.0.1", int(raw)))
+            return sock
+        if not hasattr(socket, "AF_UNIX"):
+            raise OSError("af_unix_unsupported")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(str(self.endpoint))
+        return sock
+
+    def _request(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if self._disabled:
+            return None
+        try:
+            with self._connect() as sock:
+                sock.sendall(json.dumps(payload).encode("utf-8") + b"\n")
+                buffer = bytearray()
+                while b"\n" not in buffer:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    buffer.extend(chunk)
+                    if len(buffer) > 256 * 1024 * 1024:
+                        raise OSError("response_too_large")
+            line = bytes(buffer).split(b"\n", 1)[0]
+            if not line:
+                return None
+            data = json.loads(line.decode("utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:  # noqa: BLE001 - any failure means "fall back"
+            return None
+
+    def _spawn(self) -> None:
+        """Start the daemon detached, once, guarded by a lock file.
+
+        Restarting the machine, or an idle timeout, leaves no listener behind.
+        Without this the "resident" service would only ever be resident until
+        the first idle period. The lock keeps several concurrent agents from
+        each spawning their own copy (which would also fight over VRAM).
+        """
+        import subprocess
+
+        if self._autostart_attempted or not self.autostart:
+            return
+        self._autostart_attempted = True
+        server_script = SCRIPT_ROOT / "agent_memory_embed_server.py"
+        if not server_script.is_file():
+            return
+        lock_path = self.endpoint.with_suffix(self.endpoint.suffix + ".spawn.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            # Someone else is already starting it; give them a moment.
+            for _ in range(60):
+                time.sleep(0.5)
+                if self._request({"op": "ping"}):
+                    return
+            return
+        except OSError:
+            return
+        try:
+            os.close(fd)
+            log_path = self.endpoint.parent / "embed_server.log"
+            command = [
+                sys.executable,
+                str(server_script),
+                "--model", self.expected_model,
+                "--device", self.device,
+                "--embedding-dim", str(self.expected_dim),
+                "--endpoint", str(self.endpoint),
+                "--idle-timeout", str(int(env_value("EMBED_SERVER_IDLE", "1800"))),
+            ]
+            if self.require_local_model:
+                command.append("--require-local-model")
+            with log_path.open("ab") as log_file:
+                subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+                    command,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    close_fds=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "DETACHED_PROCESS", 0),
+                )
+            # Hold the spawn lock until the new daemon actually answers.
+            # Releasing it as soon as Popen() returned was a real race: model
+            # load takes ~12s, so a second client would see no listener, take the
+            # lock, and start a duplicate — two copies fighting over VRAM and
+            # halving throughput. The lock now covers the whole startup window.
+            deadline = time.monotonic() + float(env_value("EMBED_SERVER_STARTUP", "60"))
+            while time.monotonic() < deadline:
+                if self._request({"op": "ping"}):
+                    break
+                time.sleep(0.5)
+        except Exception:  # noqa: BLE001 - autostart is best effort only
+            return
+        finally:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+
+    def probe(self) -> bool:
+        """Confirm the service is alive *and* matches our model/dimension.
+
+        A stale socket file from a previous run is common after a crash or a
+        model swap; trusting it blindly would silently mix vector spaces.
+        """
+        if self._verified:
+            return True
+        reply = self._request({"op": "ping"})
+        if not reply or not reply.get("ok"):
+            # Nothing listening: try to bring it up once, then wait for it.
+            self._spawn()
+            deadline = time.monotonic() + float(env_value("EMBED_SERVER_STARTUP", "60"))
+            while time.monotonic() < deadline:
+                reply = self._request({"op": "ping"})
+                if reply and reply.get("ok"):
+                    break
+                time.sleep(0.5)
+        if not reply or not reply.get("ok"):
+            self._disabled = True
+            return False
+        if int(reply.get("dim") or 0) != int(self.expected_dim):
+            self._disabled = True
+            return False
+        model = str(reply.get("model") or "")
+        if model and self.expected_model and Path(model).name != Path(self.expected_model).name:
+            self._disabled = True
+            return False
+        self._verified = True
+        return True
+
+    def embed_query(self, query: str) -> list[float] | None:
+        if not self.probe():
+            return None
+        reply = self._request({"op": "embed_query", "query": query})
+        if not reply or not reply.get("ok"):
+            return None
+        vector = reply.get("vector")
+        if not isinstance(vector, list) or len(vector) != int(self.expected_dim):
+            return None
+        return [float(item) for item in vector]
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]] | None:
+        if not self.probe():
+            return None
+        reply = self._request({"op": "embed_documents", "texts": texts})
+        if not reply or not reply.get("ok"):
+            return None
+        vectors = reply.get("vectors")
+        if not isinstance(vectors, list) or len(vectors) != len(texts):
+            return None
+        result: list[list[float]] = []
+        for row in vectors:
+            if not isinstance(row, list) or len(row) != int(self.expected_dim):
+                return None
+            result.append([float(item) for item in row])
+        return result
+
+
 class EmbeddingGemmaEmbedder:
     def __init__(
         self,
@@ -425,6 +654,7 @@ class EmbeddingGemmaEmbedder:
         device: str = "cpu",
         cache_folder: str = "",
         require_local_model: bool = False,
+        server_endpoint: Path | None = None,
     ) -> None:
         self.model_name = model_name
         self.embedding_dim = embedding_dim
@@ -432,6 +662,19 @@ class EmbeddingGemmaEmbedder:
         self.cache_folder = cache_folder
         self.require_local_model = require_local_model
         self._model: Any | None = None
+        self.server = (
+            EmbedServerClient(
+                server_endpoint,
+                model_name,
+                embedding_dim,
+                autostart=DEFAULT_EMBED_AUTOSTART,
+                device=device,
+                require_local_model=require_local_model,
+            )
+            if server_endpoint is not None
+            else None
+        )
+        self.served_by_daemon = False
 
     def _load_model(self) -> Any:
         if self._model is not None:
@@ -492,6 +735,11 @@ class EmbeddingGemmaEmbedder:
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        if self.server is not None:
+            served = self.server.embed_documents(texts)
+            if served is not None:
+                self.served_by_daemon = True
+                return served
         model = self._load_model()
         try:
             if hasattr(model, "encode_document"):
@@ -503,6 +751,11 @@ class EmbeddingGemmaEmbedder:
         return self._normalize_vectors(raw, len(texts))
 
     def embed_query(self, query: str) -> list[float]:
+        if self.server is not None:
+            served = self.server.embed_query(query)
+            if served is not None:
+                self.served_by_daemon = True
+                return served
         model = self._load_model()
         try:
             if hasattr(model, "encode_query"):
@@ -920,9 +1173,13 @@ def parity_report(
         else:
             actual_docs = store_state.get("doc_count")
             actual_dim = store_state.get("embedding_dim")
-            if actual_docs is not None and int(actual_docs) != len(indexed):
+            # The collection stores one entry per *chunk*, not per document.
+            # Comparing it to ``len(indexed)`` (a document count) produced a
+            # permanent false failure: 112 docs legitimately expand to 578
+            # chunks. Compare like with like against the chunk ledger.
+            if actual_docs is not None and int(actual_docs) != chunk_count:
                 store_problems.append(
-                    f"collection_doc_count_mismatch: store={actual_docs} ledger_indexed={len(indexed)}"
+                    f"collection_chunk_count_mismatch: store={actual_docs} ledger_chunks={chunk_count}"
                 )
             if expected_dim and actual_dim is not None and int(actual_dim) != int(expected_dim):
                 store_problems.append(
@@ -1011,6 +1268,7 @@ def run_indexing(args: argparse.Namespace, sqlite_index: Any, conn: sqlite3.Conn
         args.device,
         args.cache_folder,
         args.require_local_model,
+        server_endpoint=args.embed_endpoint,
     )
     stats = {
         "status": "ok",
@@ -1060,8 +1318,19 @@ def run_indexing(args: argparse.Namespace, sqlite_index: Any, conn: sqlite3.Conn
     return 0 if not stats["errors"] else 2
 
 
-def run_search(args: argparse.Namespace, conn: sqlite3.Connection, store: ZvecStore) -> int:
-    init_db(conn)
+def run_search(
+    args: argparse.Namespace,
+    conn: sqlite3.Connection,
+    store: ZvecStore,
+    *,
+    init_schema: bool = True,
+) -> int:
+    # The caller decides whether this handle is writable. On the read-only fast
+    # path init_db() would try to CREATE TABLE and fail with
+    # "attempt to write a readonly database"; the schema already exists because
+    # only writers ever reach the read-only path.
+    if init_schema:
+        init_db(conn)
     store.init()
     embedder = EmbeddingGemmaEmbedder(
         args.model,
@@ -1069,6 +1338,7 @@ def run_search(args: argparse.Namespace, conn: sqlite3.Connection, store: ZvecSt
         args.device,
         args.cache_folder,
         args.require_local_model,
+        server_endpoint=args.embed_endpoint,
     )
     try:
         query_embedding = embedder.embed_query(args.search)
@@ -1094,6 +1364,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Embedding model name or local path.")
     parser.add_argument("--device", default=DEFAULT_DEVICE, help="Device for SentenceTransformer, default: cpu.")
+    parser.add_argument(
+        "--embed-endpoint",
+        default=str(DEFAULT_EMBED_ENDPOINT) if DEFAULT_EMBED_SERVER else "",
+        help="Resident embedding service endpoint. Empty disables it and forces in-process embedding.",
+    )
     parser.add_argument("--cache-folder", default="", help="Optional Hugging Face/SentenceTransformers cache folder.")
     parser.add_argument(
         "--require-local-model",
@@ -1110,13 +1385,24 @@ def parse_args() -> argparse.Namespace:
 
 
 def run_locked(args: argparse.Namespace) -> int:
+    # Normalise the endpoint once: "" and None both mean "no resident service".
+    raw_endpoint = str(getattr(args, "embed_endpoint", "") or "").strip()
+    args.embed_endpoint = Path(raw_endpoint).expanduser() if raw_endpoint else None
     sqlite_index = load_sqlite_index()
     state_db = Path(args.state_db).expanduser().resolve()
     collection_path = Path(args.collection_path).expanduser().resolve()
     store = ZvecStore(collection_path, args.embedding_dim)
+    # A pure search is read-only. Taking the writable open path would re-run the
+    # Windows ACL hardening on every query (measured ~4.2s: a PowerShell spawn
+    # per process), which dwarfs the actual retrieval. Query-only callers get the
+    # read-only fast path; anything that mutates still goes through the hard path.
+    pure_search = bool(args.search) and not (
+        args.init or args.scan or args.prune or args.report or args.changed_file
+    )
     try:
-        with connect(state_db) as conn:
-            init_db(conn)
+        with connect(state_db, read_only=pure_search) as conn:
+            if not pure_search:
+                init_db(conn)
             if args.init:
                 store.init()
                 if not (args.scan or args.prune or args.report or args.changed_file or args.search):
@@ -1142,7 +1428,7 @@ def run_locked(args: argparse.Namespace) -> int:
                 if not report.get("parity_ok"):
                     exit_code = max(exit_code, 1)
             if args.search:
-                exit_code = max(exit_code, run_search(args, conn, store))
+                exit_code = max(exit_code, run_search(args, conn, store, init_schema=not pure_search))
             return exit_code
     except Exception as exc:
         if args.json:

@@ -28,6 +28,8 @@ LOCAL_PATH_DEFAULTS: dict[str, tuple[str, ...]] = {
     "ZVEC_LOCK": ("locks", "zvec.lock"),
     "MODEL_MANIFEST": ("models", "embeddinggemma-300m", "model-manifest.json"),
     "DEPENDENCY_LOCK": ("requirements-vector.lock",),
+    "EMBED_ENDPOINT": ("run", "embed.sock"),
+    "EMBED_SERVER_LOG": ("run", "embed_server.log"),
 }
 #: True on Windows; module-level so tests can flip it safely.
 WINDOWS = os.name == "nt"
@@ -76,6 +78,11 @@ CONFIG_KEYS: dict[str, tuple[str, ...]] = {
     "MODEL_MANIFEST": ("semantic_retrieval", "model_manifest"),
     "MODEL_REVISION": ("semantic_retrieval", "model_revision"),
     "DEPENDENCY_LOCK": ("semantic_retrieval", "dependency_lock"),
+    # Resident embedding service. Off unless explicitly enabled, so an existing
+    # install keeps behaving exactly as before after an upgrade.
+    "EMBED_SERVER": ("semantic_retrieval", "embed_server"),
+    "EMBED_ENDPOINT": ("semantic_retrieval", "embed_endpoint"),
+    "EMBED_AUTOSTART": ("semantic_retrieval", "embed_autostart"),
 }
 
 
