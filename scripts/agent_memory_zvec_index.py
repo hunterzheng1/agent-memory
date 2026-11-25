@@ -48,6 +48,9 @@ DEFAULT_EMBED_SERVER = env_value("EMBED_SERVER", "false").strip().lower() in {
 # Deliberately short: a resident service that cannot answer quickly is worse
 # than no service, because it delays every query before falling back.
 EMBED_SERVER_TIMEOUT = float(env_value("EMBED_SERVER_TIMEOUT", "2.0"))
+# Upper bound on texts per daemon round-trip. Big documents expand to 100+ chunks;
+# sending them whole spikes VRAM and is dramatically slower than batching.
+EMBED_REQUEST_CHUNK = int(env_value("EMBED_REQUEST_CHUNK", "32"))
 # Let clients revive an idle-timed-out or post-reboot daemon. Without this the
 # service would only be "resident" until the first idle period.
 DEFAULT_EMBED_AUTOSTART = env_value("EMBED_AUTOSTART", "true").strip().lower() in {
@@ -64,6 +67,9 @@ DEFAULT_REQUIRE_LOCAL_MODEL = env_value("REQUIRE_LOCAL_MODEL", "false").strip().
 }
 DEFAULT_LIMIT = 5
 CHUNK_MAX_CHARS = 1400
+# Cap the model context window. See agent_memory_embed_server.MAX_SEQ_LENGTH:
+# 32768 makes attention quadratic (83s for a 15k-char input vs 0.16s at 1024).
+MAX_SEQ_LENGTH = int(env_value("MAX_SEQ_LENGTH", "1024"))
 CHUNK_OVERLAP_CHARS = 160
 CHUNK_POLICY_VERSION = "2"
 HISTORY_SECTION_PATTERNS = ("已过时", "历史信息", "旧方案", "废弃", "不再使用")
@@ -698,6 +704,13 @@ class EmbeddingGemmaEmbedder:
             kwargs["local_files_only"] = True
         try:
             self._model = SentenceTransformer(self.model_name, **kwargs)
+            # Same reasoning as the resident daemon: 32768-token contexts make
+            # attention quadratic and turn a 15k-char input into 80+ seconds.
+            # Real chunks are <= CHUNK_MAX_CHARS, so cap the window.
+            try:
+                self._model.max_seq_length = MAX_SEQ_LENGTH
+            except Exception:  # noqa: BLE001
+                pass
         except Exception as exc:
             detail = re.sub(r"\s+", " ", str(exc)).strip()[:700]
             raise EmbedderError(
@@ -735,9 +748,21 @@ class EmbeddingGemmaEmbedder:
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        # Large documents expand to 100+ chunks (the biggest vault file is 209KB
+        # -> 103 chunks). Sending them in one call spikes VRAM and slows the
+        # encode path dramatically: measured 0.06s for a normal document vs 16-37s
+        # for the few huge ones. Chunking the request keeps memory flat and lets
+        # the daemon pipeline batches instead of thrashing.
         if self.server is not None:
-            served = self.server.embed_documents(texts)
-            if served is not None:
+            served: list[list[float]] = []
+            for start in range(0, len(texts), EMBED_REQUEST_CHUNK):
+                batch = texts[start : start + EMBED_REQUEST_CHUNK]
+                part = self.server.embed_documents(batch)
+                if part is None:
+                    served = []
+                    break
+                served.extend(part)
+            if served and len(served) == len(texts):
                 self.served_by_daemon = True
                 return served
         model = self._load_model()
@@ -900,28 +925,44 @@ class ZvecStore:
         zvec = self._load_zvec()
         if old_chunk_ids:
             self.collection.delete(ids=old_chunk_ids)
-        for chunk, embedding in zip(chunks, embeddings, strict=True):
-            self.collection.insert(
-                zvec.Doc(
-                    id=chunk.chunk_id,
-                    vectors={"embedding": embedding},
-                    fields={
-                        "path": str(chunk.path),
-                        "rel_path": chunk.rel_path,
-                        "title": chunk.title,
-                        "chunk_index": int(chunk.chunk_index),
-                        "memory_type": chunk.memory_type,
-                        "track": chunk.track,
-                        "project_id": chunk.project_id,
-                        "agent_id": chunk.agent_id,
-                        "app_id": chunk.app_id,
-                        "verified_at": chunk.verified_at,
-                    },
-                )
+        # zvec accepts a list of Docs; inserting one at a time cost a separate
+        # call (and internal transaction) per chunk. On the real vault that was
+        # 578 round-trips per full rebuild.
+        docs = [
+            zvec.Doc(
+                id=chunk.chunk_id,
+                vectors={"embedding": embedding},
+                fields={
+                    "path": str(chunk.path),
+                    "rel_path": chunk.rel_path,
+                    "title": chunk.title,
+                    "chunk_index": int(chunk.chunk_index),
+                    "memory_type": chunk.memory_type,
+                    "track": chunk.track,
+                    "project_id": chunk.project_id,
+                    "agent_id": chunk.agent_id,
+                    "app_id": chunk.app_id,
+                    "verified_at": chunk.verified_at,
+                },
             )
+            for chunk, embedding in zip(chunks, embeddings, strict=True)
+        ]
+        if docs:
+            self.collection.insert(docs)
+
+    def optimize(self) -> None:
+        """Compact the index once, after a batch of writes.
+
+        ``optimize()`` used to run inside ``replace_chunks``, i.e. once per
+        document. It rewrites/compacts segments, so calling it 112 times during a
+        rebuild dominated the runtime and gained nothing: intermediate
+        compactions are thrown away by the next write. Callers now invoke this
+        once when the whole indexing pass is done.
+        """
+
         try:
             self.collection.optimize()
-        except Exception:
+        except Exception:  # noqa: BLE001 - compaction is best effort
             pass
 
     def search(self, embedding: list[float], limit: int) -> list[tuple[str, float]]:
@@ -973,6 +1014,11 @@ def mark_state(
 
 def upsert_chunks(conn: sqlite3.Connection, chunks: list[Chunk], model: str, dim: int) -> None:
     indexed_at = utc_now()
+    # ON CONFLICT is required: chunk ids are content-derived, so re-indexing the
+    # same document (force, model swap, or a retry after a partial failure)
+    # re-inserts identical ids. A plain INSERT raised
+    # "UNIQUE constraint failed: memory_vector_chunks.chunk_id" and aborted the
+    # whole indexing pass.
     conn.executemany(
         """
         INSERT INTO memory_vector_chunks (
@@ -981,6 +1027,23 @@ def upsert_chunks(conn: sqlite3.Connection, chunks: list[Chunk], model: str, dim
           verified_at, embedding_model, embedding_dim, indexed_at
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chunk_id) DO UPDATE SET
+          path=excluded.path,
+          rel_path=excluded.rel_path,
+          doc_sha256=excluded.doc_sha256,
+          chunk_sha256=excluded.chunk_sha256,
+          chunk_index=excluded.chunk_index,
+          title=excluded.title,
+          chunk_text=excluded.chunk_text,
+          memory_type=excluded.memory_type,
+          track=excluded.track,
+          project_id=excluded.project_id,
+          agent_id=excluded.agent_id,
+          app_id=excluded.app_id,
+          verified_at=excluded.verified_at,
+          embedding_model=excluded.embedding_model,
+          embedding_dim=excluded.embedding_dim,
+          indexed_at=excluded.indexed_at
         """,
         [
             (
@@ -1313,6 +1376,10 @@ def run_indexing(args: argparse.Namespace, sqlite_index: Any, conn: sqlite3.Conn
                 cast_errors.append(f"{doc.rel_path}: {detail}")
     if stats["errors"]:
         stats["status"] = "partial_error" if int(stats["docs_indexed"]) or int(stats["docs_unchanged"]) else "error"
+    # Compact once for the whole pass. Doing it per document (the old behaviour)
+    # repeatedly rewrote segments whose work the next insert immediately undid.
+    if int(stats["docs_indexed"]) or int(stats["pruned_chunks"]):
+        store.optimize()
     stats["parity"] = parity_report(conn, vault_root)
     print_scan_result(stats, args.json)
     return 0 if not stats["errors"] else 2

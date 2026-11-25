@@ -51,6 +51,9 @@ MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_TEXTS_PER_REQUEST = 512
 MAX_TEXT_CHARS = 100_000
 
+# Keep this in sync with CHUNK_MAX_CHARS (1400 chars ~ 700-900 CJK tokens).
+# Raising it re-introduces the quadratic attention blow-up described below.
+MAX_SEQ_LENGTH = int(os.environ.get("AGENT_MEMORY_MAX_SEQ_LENGTH", "1024"))
 DEFAULT_IDLE_TIMEOUT_SECONDS = 1800
 DEFAULT_MAX_REQUESTS = 0  # 0 = unlimited
 
@@ -103,6 +106,17 @@ class EmbeddingBackend:
             except Exception as exc:  # noqa: BLE001 - surface load failure verbatim
                 detail = re.sub(r"\s+", " ", str(exc)).strip()[:500]
                 raise RuntimeError(f"embedding_model_load_failed detail={detail}") from exc
+
+            # Cap the sequence length. Qwen3-Embedding advertises 32768 tokens,
+            # but attention cost grows quadratically: one 15000-char input took
+            # 83s at 32768 vs 0.16s at 1024 (measured on this RTX 4070). Chunks
+            # are capped at CHUNK_MAX_CHARS=1400 (~700-900 CJK tokens), so 1024
+            # covers every real chunk while keeping pathological inputs cheap.
+            # Without this, indexing the vault took ~4 minutes instead of ~10s.
+            try:
+                self._model.max_seq_length = MAX_SEQ_LENGTH
+            except Exception:  # noqa: BLE001 - not all models expose it
+                pass
 
             # Record what we actually got. If CUDA was requested but unavailable,
             # sentence-transformers silently degrades to CPU; surfacing that is
@@ -229,6 +243,42 @@ def handle_request(backend: EmbeddingBackend, request: dict[str, Any]) -> dict[s
     return {"ok": False, "error": "unknown_op"}
 
 
+def _endpoint_is_live(endpoint: Path) -> bool:
+    """True when something already answers the protocol on ``endpoint``."""
+
+    raw = ""
+    try:
+        if endpoint.is_file():
+            raw = endpoint.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    try:
+        if raw.isdigit():
+            sock = socket.create_connection(("127.0.0.1", int(raw)), timeout=1.0)
+        else:
+            if not hasattr(socket, "AF_UNIX"):
+                return False
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(1.0)
+            sock.connect(raw)
+    except OSError:
+        return False
+    try:
+        with sock:
+            sock.sendall(json.dumps({"op": "ping"}).encode("utf-8") + b"\n")
+            buffer = b""
+            while b"\n" not in buffer:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buffer += chunk
+        return b'"ok"' in buffer
+    except OSError:
+        return False
+
+
 def serve(
     backend: EmbeddingBackend,
     endpoint: Path,
@@ -236,6 +286,15 @@ def serve(
     max_requests: int,
     use_tcp: bool,
 ) -> int:
+    # Refuse to start when something already answers on this endpoint. Two live
+    # daemons with different models is a real failure mode seen here: an old
+    # MiniLM daemon (384 dims) stayed up while a new Qwen3 one (1024 dims)
+    # started, so clients silently alternated between two vector spaces and
+    # indexing looked randomly slow and corrupt. The newcomer exits instead.
+    if _endpoint_is_live(endpoint):
+        _log(f"already_running endpoint={endpoint} exit")
+        return 0
+
     backend.load()  # fail fast: a daemon that cannot load its model is useless
 
     if endpoint.exists():

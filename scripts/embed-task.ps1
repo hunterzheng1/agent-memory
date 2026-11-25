@@ -62,10 +62,17 @@ switch ($Action) {
         }
         # The daemon reads model/device/dimension from the same TOML the rest of
         # the runtime uses, so a model swap needs no task re-registration.
+        #
+        # --idle-timeout 0 = never idle-exit. This daemon starts once per logon,
+        # and a cold start costs ~10-15s (importing sentence_transformers alone
+        # is ~6s). Letting it expire would make the first query after every idle
+        # window pay that again. Client-spawned daemons keep the default timeout
+        # so a stray one cannot pin VRAM forever.
         $arguments = @(
             ('"{0}"' -f $serverScript),
             '--from-config',
-            '--endpoint', ('"{0}"' -f $endpoint)
+            '--endpoint', ('"{0}"' -f $endpoint),
+            '--idle-timeout', '0'
         ) -join ' '
         if ($PlanOnly) {
             [pscustomobject]@{
