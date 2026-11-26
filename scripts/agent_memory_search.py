@@ -838,7 +838,30 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def _make_stdout_unicode_safe() -> None:
+    """Never crash while printing search results.
+
+    Results contain CJK titles, paths and excerpts. On a zh-CN Windows console
+    the default codec is GBK, so printing them raises
+    ``UnicodeEncodeError: 'gbk' codec can't encode character ...`` and the whole
+    search exits non-zero *after* it already found results -- an agent sees a
+    failed command with no output. Reconfigure the stream to UTF-8 and fall back
+    to replacement instead of dying; encoding problems must never turn a
+    successful retrieval into a failure.
+    """
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+
+
 def main() -> int:
+    _make_stdout_unicode_safe()
     args = parse_args()
     if args.redact_legacy_logs:
         payload = redact_legacy_search_logs()
