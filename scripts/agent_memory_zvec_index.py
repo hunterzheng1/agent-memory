@@ -1221,7 +1221,10 @@ def parity_report(
 
     eligible_docs = load_index_docs(conn, vault_root)
     eligible = {str(doc.path): doc.rel_path for doc in eligible_docs}
-    rows = conn.execute("SELECT path, rel_path, status, chunk_count, last_error FROM memory_vector_index_state").fetchall()
+    # Separate map: the parity check below needs each document's current content
+    # hash, while ``eligible`` only carries the relative path.
+    eligible_sha = {str(doc.path): doc.sha256 for doc in eligible_docs}
+    rows = conn.execute("SELECT path, rel_path, doc_sha256, status, chunk_count, last_error FROM memory_vector_index_state").fetchall()
     indexed = {str(row["path"]): row for row in rows if row["status"] == "indexed" and str(row["path"]) in eligible}
     all_state_paths = {str(row["path"]) for row in rows}
     missing = sorted(eligible[path] for path in eligible.keys() - indexed.keys())
@@ -1256,12 +1259,28 @@ def parity_report(
                     f"collection_dim_mismatch: store={actual_dim} configured={expected_dim}"
                 )
 
+    # A document edited since it was embedded is the normal state between an
+    # edit and the next index pass, not a defect -- an actively edited project
+    # file sits there most of the time. Report it separately so callers can tell
+    # "needs a refresh" from "the store disagrees with the ledger".
+    pending_reindex = sorted(
+        str(row["rel_path"] or row["path"])
+        for row in rows
+        if str(row["path"]) in eligible
+        and str(row["status"]) == "indexed"
+        and str(row["doc_sha256"] or "") != eligible_sha.get(str(row["path"]), "")
+    )
+    structural_ok = not missing and not stale and not errors and not store_problems
     return {
         "eligible_docs": len(eligible), "indexed_docs": len(indexed), "chunk_count": chunk_count,
         "missing_docs": missing, "stale_paths": stale, "errors": errors,
+        "pending_reindex": pending_reindex,
         "collection": store_state,
         "collection_problems": store_problems,
-        "parity_ok": not missing and not stale and not errors and not store_problems,
+        # Kept strict for callers that gate on it (indexing uses this to decide
+        # whether a pass is complete); pending_reindex is exposed separately.
+        "parity_ok": structural_ok,
+        "structural_ok": structural_ok,
     }
 
 

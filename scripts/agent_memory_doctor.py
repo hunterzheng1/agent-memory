@@ -1052,7 +1052,6 @@ def collect_checks(allow_dirty_memory: bool = False) -> list[dict[str, Any]]:
                 for row in states
                 if str(row["status"]) == "error"
             )
-            vector_ok = not (vector_missing or vector_stale or vector_hash_mismatch or vector_errors)
             # The ledger alone is not evidence: it can report "111 indexed" while
             # the collection holds zero vectors (exactly what happened on this
             # host). Verify the real store's doc count and dimension too.
@@ -1060,31 +1059,55 @@ def collect_checks(allow_dirty_memory: bool = False) -> list[dict[str, Any]]:
                 conn.execute("SELECT COUNT(*) FROM memory_vector_chunks").fetchone()[0]
             )
             store_state, store_problems = inspect_vector_store(ledger_chunks)
-            vector_ok = vector_ok and not store_problems
-            add(
-                checks,
-                "zvec_parity",
-                "pass" if vector_ok else "fail",
-                (
+
+            # A document whose content changed since it was embedded is *not* a
+            # defect: it is the normal state between an edit and the next index
+            # pass, and an actively edited project file sits in it most of the
+            # time. Failing here made doctor scream on a healthy system. Only
+            # structural problems (missing/stale/error rows, or the collection
+            # disagreeing with the ledger) are real failures.
+            pending_reindex = list(vector_hash_mismatch)
+            structural_problems = [
+                *vector_missing, *vector_stale, *vector_errors, *store_problems
+            ]
+            if not structural_problems and not pending_reindex:
+                add(
+                    checks,
+                    "zvec_parity",
+                    "pass",
                     f"Zvec covers {len(indexed & eligible.keys())}/{len(eligible)} docs; "
                     f"collection holds {store_state.get('doc_count')} vectors at "
-                    f"{store_state.get('embedding_dim')} dims."
-                    if vector_ok
-                    else "Zvec index does not match the ledger or the configured dimension: "
-                         + "; ".join(
-                             [*vector_missing, *vector_stale, *vector_hash_mismatch, *vector_errors,
-                              *store_problems][:5]
-                         )
-                ),
-                {
-                    "missing": vector_missing,
-                    "stale": vector_stale,
-                    "hash_mismatch": vector_hash_mismatch,
-                    "errors": vector_errors,
-                    "collection": store_state,
-                    "collection_problems": store_problems,
-                },
-            )
+                    f"{store_state.get('embedding_dim')} dims.",
+                )
+            elif not structural_problems:
+                add(
+                    checks,
+                    "zvec_parity",
+                    "warn",
+                    f"Zvec is consistent but {len(pending_reindex)} doc(s) changed since "
+                    "they were embedded; the next closeout or "
+                    "`memoryctl zvec --scan --prune` refreshes them.",
+                    {
+                        "pending_reindex": pending_reindex,
+                        "collection": store_state,
+                    },
+                )
+            else:
+                add(
+                    checks,
+                    "zvec_parity",
+                    "fail",
+                    "Zvec index does not match the ledger or the configured dimension: "
+                    + "; ".join([*structural_problems, *pending_reindex][:5]),
+                    {
+                        "missing": vector_missing,
+                        "stale": vector_stale,
+                        "hash_mismatch": vector_hash_mismatch,
+                        "errors": vector_errors,
+                        "collection": store_state,
+                        "collection_problems": store_problems,
+                    },
+                )
     else:
         add(checks, "zvec_parity", "warn", "Optional vector index is not initialized.")
     if SEMANTIC_ENABLED:

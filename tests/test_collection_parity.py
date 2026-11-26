@@ -144,6 +144,39 @@ class CollectionParityTests(unittest.TestCase):
             self.assertTrue(report["parity_ok"], report)
             self.assertEqual(report["collection_problems"], [])
 
+    def test_edited_doc_is_pending_reindex_not_structural_failure(self) -> None:
+        """A document edited after embedding must not fail structural parity.
+
+        An actively edited project file is in this state most of the time. It
+        needs a refresh, not a failure: doctor reports it as a warning so a
+        healthy system does not scream between an edit and the next index pass.
+        """
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as raw:
+            root = Path(raw).resolve()
+            db = root / "state.sqlite"
+            vault = self._vault(root)
+            ledger_db(db, [str(vault / "a.md")], vault)
+            # Simulate an edit after embedding: the ledger hash no longer matches
+            # the document's current content hash.
+            conn = sqlite3.connect(db)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute(
+                    "UPDATE memory_vector_index_state SET doc_sha256='stale-hash'"
+                )
+                conn.commit()
+                store = FakeStore(
+                    {"exists": True, "doc_count": 1, "embedding_dim": 768, "error": ""}
+                )
+                report = zvec_index.parity_report(conn, vault, store, 768)
+            finally:
+                conn.close()
+            self.assertEqual(report["pending_reindex"], ["a.md"], report)
+            self.assertEqual(report["collection_problems"], [])
+            # Structural parity still holds: nothing is missing or orphaned.
+            self.assertTrue(report["structural_ok"], report)
+
     def test_report_without_store_keeps_ledger_only_behaviour(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as raw:
             root = Path(raw).resolve()
