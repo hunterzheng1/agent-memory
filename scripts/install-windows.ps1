@@ -476,6 +476,36 @@ if ($configureFreshVault) {
 }
 
 $env:AGENT_MEMORY_CONFIG_FILE = $configPath
+# A caller's AGENT_MEMORY_* environment (e.g. a developer shell that exports
+# AGENT_MEMORY_CONFIG_ROOT for the live runtime) overrides the TOML, so an
+# install into a temporary root would validate the *host* runtime instead and
+# fail with "runtime_manifest: Installed runtime drifted from its manifest".
+# The installer owns the target: clear the ambient pointers so every child
+# process (config validation, index bootstrap, doctor) resolves this ConfigRoot.
+$ambientOverrides = @(
+    'AGENT_MEMORY_CONFIG_ROOT',
+    'AGENT_MEMORY_ROOT',
+    'AGENT_MEMORY_GIT_ROOT',
+    'AGENT_MEMORY_STATE_DB',
+    'AGENT_MEMORY_AUDIT_DB',
+    'AGENT_MEMORY_PYTHON',
+    'AGENT_MEMORY_ZVEC_PYTHON',
+    'AGENT_MEMORY_VECTOR_DIR',
+    'AGENT_MEMORY_EMBEDDING_MODEL',
+    'AGENT_MEMORY_EMBEDDING_DIM',
+    'AGENT_MEMORY_EMBEDDING_DEVICE',
+    'AGENT_MEMORY_MODEL_MANIFEST',
+    'AGENT_MEMORY_MODEL_REVISION',
+    'AGENT_MEMORY_DEPENDENCY_LOCK',
+    'AGENT_MEMORY_SEMANTIC_ENABLED',
+    'AGENT_MEMORY_VECTOR_AFTER_CLOSEOUT',
+    'AGENT_MEMORY_EMBED_SERVER',
+    'AGENT_MEMORY_EMBED_ENDPOINT',
+    'AGENT_MEMORY_EMBED_AUTOSTART'
+)
+foreach ($ambientName in $ambientOverrides) {
+    Remove-Item -LiteralPath "Env:$ambientName" -ErrorAction SilentlyContinue
+}
 $configValidation = @'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -552,12 +582,35 @@ if ($InstallAuditTask) {
 # changes the file inside this boundary; refresh the snapshot first so the check
 # reflects the post-install state instead of a transient mid-write read.
 Set-InstallerPathSnapshot
-# doctor verifies (and may tighten) the state DB DACL, which legitimately
-# changes the file inside this boundary; refresh the snapshot first so the check
-# reflects the post-install state instead of a transient mid-write read.
-Set-InstallerPathSnapshot
 Assert-InstallerBoundary
-Invoke-Checked $venvPython @((Join-Path $runtimeScripts 'agent_memory_doctor.py')) 'doctor'
+# doctor resolves CONFIG_ROOT from the environment *before* the TOML, so an
+# inherited AGENT_MEMORY_CONFIG_ROOT (a developer shell, or a CI runner pointing
+# at the live runtime) would make it verify the host runtime instead of this
+# ConfigRoot -- every fresh install then failed with
+# "runtime_manifest: Installed runtime drifted from its manifest".
+# Windows PowerShell 5.1 has no Start-Process -Environment, so scrub the
+# current process block, run doctor, then restore it. The child inherits it.
+# Tighten the state DB family before verification. SQLite creates -wal/-shm
+# lazily and deletes them on last close, so their DACLs can still be inherited
+# (world-readable) at this point. verify() reports that as permissions.ok=false,
+# which surfaced as "runtime_manifest: Installed runtime drifted from its
+# manifest" on every fresh install. Hardening here is idempotent.
+& $venvPython -c "import sys;sys.path.insert(0,sys.argv[1]);import agent_memory_state as s;s.harden_sqlite_files(sys.argv[2])" $runtimeScripts (Join-Path $ConfigRoot 'state.sqlite')
+$savedEnv = @{}
+foreach ($ambientName in $ambientOverrides) {
+    $savedEnv[$ambientName] = [System.Environment]::GetEnvironmentVariable($ambientName)
+    Remove-Item -LiteralPath "Env:$ambientName" -ErrorAction SilentlyContinue
+}
+try {
+    Invoke-Checked $venvPython @((Join-Path $runtimeScripts 'agent_memory_doctor.py')) 'doctor'
+} finally {
+    foreach ($ambientName in $ambientOverrides) {
+        $previous = $savedEnv[$ambientName]
+        if ($null -ne $previous) {
+            Set-Item -LiteralPath "Env:$ambientName" -Value $previous
+        }
+    }
+}
 Write-Warning 'windows_acl: POSIX modes are not a Windows access boundary; NTFS ACLs on the state DB and audit ledger are verified (and tightened when needed) on open and by doctor.'
 Write-Output '[OK] Windows installation complete'
 Write-Output "Vault: $MemoryRoot"

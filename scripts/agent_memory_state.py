@@ -584,6 +584,13 @@ def secure_sqlite_connect(
                 # fall back without surfacing later during a caller query.
                 connection.execute("PRAGMA schema_version").fetchone()
             if repair_permissions:
+                # Force WAL/SHM to exist *before* hardening. They are created
+                # lazily on first write, so hardening right after connect left
+                # them with inherited, world-readable ACLs -- and because SQLite
+                # deletes them on last close, the harden at close never saw them
+                # either. That made state.sqlite-wal permanently unverified and
+                # failed runtime verification on every fresh install.
+                connection.execute("PRAGMA schema_version").fetchone()
                 harden_sqlite_files(path)
             return connection
         except Exception:

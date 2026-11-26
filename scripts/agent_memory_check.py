@@ -65,6 +65,7 @@ PUBLIC_REQUIRED_FILES = [
 
 REQUIRED_LOCAL_FILES = [
     SCRIPT_ROOT / "bootstrap.py",
+    SCRIPT_ROOT / "embed-task.ps1",
     SCRIPT_ROOT / "agent_memory_check.py",
     SCRIPT_ROOT / "agent_memory_evolution.py",
     SCRIPT_ROOT / "agent_memory_index.py",
@@ -80,6 +81,7 @@ REQUIRED_LOCAL_FILES = [
     SCRIPT_ROOT / "agent_memory_redact_search_log.py",
     SCRIPT_ROOT / "agent_memory_retrieval_benchmark.py",
     SCRIPT_ROOT / "agent_memory_doctor.py",
+    SCRIPT_ROOT / "agent_memory_embed_server.py",
     SCRIPT_ROOT / "agent_memory_decision_outcomes.py",
     SCRIPT_ROOT / "agent_memory_host.py",
     SCRIPT_ROOT / "agent_memory_lock.py",

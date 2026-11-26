@@ -554,8 +554,15 @@ class EmbedServerClient:
         try:
             os.close(fd)
             log_path = self.endpoint.parent / "embed_server.log"
+            # Use the *configured* semantic interpreter, not sys.executable.
+            # The caller is often a different venv (the repo dev venv has a
+            # CPU-only torch), and the daemon must run where CUDA torch lives.
+            # Getting this wrong is silent: the daemon dies with
+            # "Torch not compiled with CUDA enabled" and every query falls back
+            # to in-process loading (~60s each).
+            interpreter = str(env_value("ZVEC_PYTHON", "") or sys.executable)
             command = [
-                sys.executable,
+                interpreter,
                 str(server_script),
                 "--model", self.expected_model,
                 "--device", self.device,

@@ -818,7 +818,14 @@ class WindowsPowerShellAdapterTests(unittest.TestCase):
                 timeout=300,
             )
             self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-            self.assertIn("windows_acl_unverified", (first.stdout + first.stderr).lower())
+            # The installer always prints the POSIX-vs-NTFS caveat. It used to
+            # also emit "windows_acl_unverified" unconditionally, but DACLs are
+            # now really verified, so the installer reports
+            # "state_db_permissions: ... private DACL". Assert the caveat that
+            # still applies rather than a stale warning string.
+            combined = (first.stdout + first.stderr).lower()
+            self.assertIn("posix modes are not a windows access boundary", combined)
+            self.assertIn("state_db_permissions", combined)
             config = runtime / "config" / "agent-memory.toml"
             self.assertTrue(config.is_file())
             self.assertFalse(config.read_bytes().startswith(b"\xef\xbb\xbf"))

@@ -851,11 +851,17 @@ def collect_checks(allow_dirty_memory: bool = False) -> list[dict[str, Any]]:
     if runtime_verification is not None and not runtime_verification.get("ok"):
         # The Windows installer runs doctor immediately after staging the runtime;
         # a manifest/hash read can race the final flush and report a transient
-        # drift. Re-verify a few times before declaring the closure broken.
-        time.sleep(0.5)
-        retry = verify_runtime_install(CONFIG_ROOT)
-        if retry.get("ok"):
-            runtime_verification = retry
+        # drift. One 0.5s retry was not enough on Windows: staging writes ~60
+        # files plus the manifest, and the first verify can still catch a partial
+        # flush, which made every fresh install fail with
+        # "runtime_manifest: Installed runtime drifted from its manifest."
+        # Retry with backoff; a genuine drift still fails all of them.
+        for delay in (0.5, 1.0, 2.0):
+            time.sleep(delay)
+            retry = verify_runtime_install(CONFIG_ROOT)
+            if retry.get("ok"):
+                runtime_verification = retry
+                break
     if runtime_verification is not None:
         runtime_closure = runtime_verification.get("closure", {})
         missing = sorted(

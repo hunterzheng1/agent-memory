@@ -211,8 +211,17 @@ class WriteIntentTests(unittest.TestCase):
             from agent_memory_state import sqlite_permission_report
 
             report = sqlite_permission_report(self.module.STATE_DB)
-            self.assertFalse(report["mode_enforced"])
-            self.assertIn("windows_acl_unverified", report["warnings"])
+            # This assertion predates Windows ACL verification (c1741f2): back
+            # then a DACL could not be checked, so the honest expectation was
+            # "unverified". Now the DACL is really inspected, so on a healthy
+            # host the report is enforced; on a host where PowerShell is
+            # unavailable it still degrades to the unverified warning. Accept
+            # either, but never a report that claims safety while listing issues.
+            self.assertEqual(report["issues"], [])
+            if report["mode_enforced"]:
+                self.assertNotIn("windows_acl_unverified", report["warnings"])
+            else:
+                self.assertIn("windows_acl_unverified", report["warnings"])
         with closing(sqlite3.connect(self.module.STATE_DB)) as conn:
             snapshot, audit_count = conn.execute(
                 "SELECT proposal_canonical_snapshot, "
