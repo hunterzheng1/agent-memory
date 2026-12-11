@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import socket
 import sys
 import threading
@@ -89,6 +90,11 @@ class EmbeddingBackend:
             if self._model is not None:
                 return
             started = time.monotonic()
+            os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+            os.environ.setdefault("TQDM_DISABLE", "1")
+            if self.require_local:
+                os.environ.setdefault("HF_HUB_OFFLINE", "1")
+                os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
             try:
                 import numpy  # noqa: F401  (fail fast with a clear message)
                 from sentence_transformers import SentenceTransformer
@@ -256,12 +262,12 @@ def _endpoint_is_live(endpoint: Path) -> bool:
         return False
     try:
         if raw.isdigit():
-            sock = socket.create_connection(("127.0.0.1", int(raw)), timeout=1.0)
+            sock = socket.create_connection(("127.0.0.1", int(raw)), timeout=0.5)
         else:
             if not hasattr(socket, "AF_UNIX"):
                 return False
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(1.0)
+            sock.settimeout(0.5)
             sock.connect(raw)
     except OSError:
         return False
@@ -307,6 +313,7 @@ def serve(
         use_tcp = True
         _log("af_unix_unavailable_falling_back_to_tcp")
 
+    port: int | None = None
     if use_tcp:
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -321,10 +328,32 @@ def serve(
     server.settimeout(1.0)
     _log(f"listening endpoint={endpoint} transport={'tcp' if use_tcp else 'unix'}")
 
+    stop_requested = threading.Event()
+    previous_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            stop_requested.set()
+
+        for sig in (
+            signal.SIGINT,
+            getattr(signal, "SIGTERM", None),
+            getattr(signal, "SIGBREAK", None),
+        ):
+            if sig is None:
+                continue
+            try:
+                previous_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_signal)
+            except (ValueError, OSError):
+                pass
+
     served = 0
     last_activity = time.monotonic()
     try:
         while True:
+            if stop_requested.is_set():
+                _log("signal_exit")
+                break
             if idle_timeout and (time.monotonic() - last_activity) > idle_timeout:
                 _log("idle_timeout_exit")
                 break
@@ -368,10 +397,18 @@ def serve(
                     _log("shutdown_requested")
                     break
     finally:
+        for sig, handler in previous_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
         server.close()
         try:
             if endpoint.exists():
-                endpoint.unlink()
+                if not use_tcp or (
+                    port is not None and endpoint.read_text(encoding="utf-8").strip() == str(port)
+                ):
+                    endpoint.unlink()
         except OSError:
             pass
         _log(f"stopped served={served}")
@@ -388,6 +425,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--idle-timeout", type=float, default=DEFAULT_IDLE_TIMEOUT_SECONDS)
     parser.add_argument("--max-requests", type=int, default=DEFAULT_MAX_REQUESTS)
     parser.add_argument("--tcp", action="store_true", help="Use TCP loopback instead of AF_UNIX.")
+    parser.add_argument("--log-file", default="", help="Optional log file for stdout/stderr (useful under pythonw.exe).")
     parser.add_argument(
         "--from-config",
         action="store_true",
@@ -452,10 +490,26 @@ def apply_config_defaults(args: argparse.Namespace) -> argparse.Namespace:
     return args
 
 
+def _configure_logging(log_file: Path | None, endpoint: Path) -> None:
+    if log_file is None and sys.stdout is not None and sys.stderr is not None:
+        return
+    target = log_file if log_file is not None else endpoint.parent / "embed_server.log"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stream = target.open("a", encoding="utf-8", errors="replace", buffering=1)
+    sys.stdout = stream
+    sys.stderr = stream
+
+
 def main() -> int:
     args = apply_config_defaults(parse_args())
     endpoint = Path(args.endpoint).expanduser()
     endpoint.parent.mkdir(parents=True, exist_ok=True)
+    log_file = Path(args.log_file).expanduser() if str(args.log_file).strip() else None
+    _configure_logging(log_file, endpoint)
+    _log(
+        f"starting pid={os.getpid()} model={args.model} device={args.device} "
+        f"dim={args.embedding_dim} endpoint={endpoint}"
+    )
     backend = EmbeddingBackend(
         args.model, args.device, args.embedding_dim, args.require_local_model
     )

@@ -45,9 +45,13 @@ DEFAULT_EMBED_SERVER = env_value("EMBED_SERVER", "false").strip().lower() in {
     "yes",
     "on",
 }
-# Deliberately short: a resident service that cannot answer quickly is worse
-# than no service, because it delays every query before falling back.
+# Deliberately short for ping: a resident service that cannot answer quickly
+# is worse than no service, because it delays every query before falling back.
+# Document batches use a larger timeout so GPU encoding does not falsely time out.
 EMBED_SERVER_TIMEOUT = float(env_value("EMBED_SERVER_TIMEOUT", "2.0"))
+EMBED_SERVER_PING_TIMEOUT = float(env_value("EMBED_SERVER_PING_TIMEOUT", "0.5"))
+EMBED_SERVER_DOC_TIMEOUT = float(env_value("EMBED_SERVER_DOC_TIMEOUT", "30.0"))
+EMBED_SERVER_STARTUP = float(env_value("EMBED_SERVER_STARTUP", "60.0"))
 # Upper bound on texts per daemon round-trip. Big documents expand to 100+ chunks;
 # sending them whole spikes VRAM and is dramatically slower than batching.
 EMBED_REQUEST_CHUNK = int(env_value("EMBED_REQUEST_CHUNK", "32"))
@@ -471,11 +475,21 @@ class EmbedServerClient:
         autostart: bool = True,
         device: str = "cpu",
         require_local_model: bool = False,
+        ping_timeout: float = EMBED_SERVER_PING_TIMEOUT,
+        doc_timeout: float = EMBED_SERVER_DOC_TIMEOUT,
+        startup_timeout: float | None = None,
     ) -> None:
         self.endpoint = Path(endpoint) if not isinstance(endpoint, Path) else endpoint
         self.expected_model = expected_model
         self.expected_dim = expected_dim
         self.timeout = timeout
+        self.ping_timeout = ping_timeout
+        self.doc_timeout = doc_timeout
+        self.startup_timeout = (
+            float(env_value("EMBED_SERVER_STARTUP", str(EMBED_SERVER_STARTUP)))
+            if startup_timeout is None
+            else startup_timeout
+        )
         self.autostart = autostart
         self.device = device
         self.require_local_model = require_local_model
@@ -483,28 +497,31 @@ class EmbedServerClient:
         self._disabled = False
         self._autostart_attempted = False
 
-    def _connect(self) -> Any:
+    def _connect(self, timeout: float | None = None) -> Any:
         import socket
 
+        effective_timeout = self.timeout if timeout is None else timeout
         raw = self.endpoint.read_text(encoding="utf-8").strip() if self.endpoint.is_file() else ""
         # A TCP fallback writes a bare port number; AF_UNIX uses the path itself.
         if raw.isdigit():
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(self.timeout)
-            sock.connect(("127.0.0.1", int(raw)))
+        else:
+            if not hasattr(socket, "AF_UNIX"):
+                raise OSError("af_unix_unsupported")
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(effective_timeout)
+            sock.connect(("127.0.0.1", int(raw)) if raw.isdigit() else str(self.endpoint))
             return sock
-        if not hasattr(socket, "AF_UNIX"):
-            raise OSError("af_unix_unsupported")
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        sock.connect(str(self.endpoint))
-        return sock
+        except Exception:
+            sock.close()
+            raise
 
-    def _request(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+    def _request(self, payload: dict[str, Any], timeout: float | None = None) -> dict[str, Any] | None:
         if self._disabled:
             return None
         try:
-            with self._connect() as sock:
+            with self._connect(timeout=timeout) as sock:
                 sock.sendall(json.dumps(payload).encode("utf-8") + b"\n")
                 buffer = bytearray()
                 while b"\n" not in buffer:
@@ -522,83 +539,119 @@ class EmbedServerClient:
         except Exception:  # noqa: BLE001 - any failure means "fall back"
             return None
 
-    def _spawn(self) -> None:
-        """Start the daemon detached, once, guarded by a lock file.
+    def _ping(self) -> dict[str, Any] | None:
+        return self._request({"op": "ping"}, timeout=self.ping_timeout)
+
+    def _spawn(self) -> dict[str, Any] | None:
+        """Start the daemon detached, once, guarded by an OS lock file.
 
         Restarting the machine, or an idle timeout, leaves no listener behind.
         Without this the "resident" service would only ever be resident until
-        the first idle period. The lock keeps several concurrent agents from
-        each spawning their own copy (which would also fight over VRAM).
+        the first idle period. The OS lock is released automatically by the
+        kernel if a spawner crashes, avoiding stale lock files that permanently
+        block autostart.
         """
         import subprocess
 
         if self._autostart_attempted or not self.autostart:
-            return
+            return None
         self._autostart_attempted = True
         server_script = SCRIPT_ROOT / "agent_memory_embed_server.py"
         if not server_script.is_file():
-            return
+            return None
         lock_path = self.endpoint.with_suffix(self.endpoint.suffix + ".spawn.lock")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            # Someone else is already starting it; give them a moment.
-            for _ in range(60):
-                time.sleep(0.5)
-                if self._request({"op": "ping"}):
-                    return
-            return
+            handle_cm = lock_path.open("a+", encoding="utf-8")
         except OSError:
-            return
-        try:
-            os.close(fd)
-            log_path = self.endpoint.parent / "embed_server.log"
-            # Use the *configured* semantic interpreter, not sys.executable.
-            # The caller is often a different venv (the repo dev venv has a
-            # CPU-only torch), and the daemon must run where CUDA torch lives.
-            # Getting this wrong is silent: the daemon dies with
-            # "Torch not compiled with CUDA enabled" and every query falls back
-            # to in-process loading (~60s each).
-            interpreter = str(env_value("ZVEC_PYTHON", "") or sys.executable)
-            command = [
-                interpreter,
-                str(server_script),
-                "--model", self.expected_model,
-                "--device", self.device,
-                "--embedding-dim", str(self.expected_dim),
-                "--endpoint", str(self.endpoint),
-                "--idle-timeout", str(int(env_value("EMBED_SERVER_IDLE", "1800"))),
-            ]
-            if self.require_local_model:
-                command.append("--require-local-model")
-            with log_path.open("ab") as log_file:
-                subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-                    command,
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    close_fds=True,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                    | getattr(subprocess, "DETACHED_PROCESS", 0),
-                )
-            # Hold the spawn lock until the new daemon actually answers.
-            # Releasing it as soon as Popen() returned was a real race: model
-            # load takes ~12s, so a second client would see no listener, take the
-            # lock, and start a duplicate — two copies fighting over VRAM and
-            # halving throughput. The lock now covers the whole startup window.
-            deadline = time.monotonic() + float(env_value("EMBED_SERVER_STARTUP", "60"))
-            while time.monotonic() < deadline:
-                if self._request({"op": "ping"}):
-                    break
-                time.sleep(0.5)
-        except Exception:  # noqa: BLE001 - autostart is best effort only
-            return
-        finally:
+            return None
+
+        with handle_cm as handle:
             try:
-                lock_path.unlink()
+                acquired = try_lock(handle, exclusive=True)
             except OSError:
-                pass
+                return None
+
+            if not acquired:
+                # Another live process is starting the daemon; wait up to startup_timeout.
+                deadline = time.monotonic() + max(self.startup_timeout, 0.0)
+                while time.monotonic() < deadline:
+                    reply = self._ping()
+                    if reply and reply.get("ok"):
+                        return reply
+                    try:
+                        if try_lock(handle, exclusive=True):
+                            unlock(handle)
+                            final_reply = self._ping()
+                            return final_reply if (final_reply and final_reply.get("ok")) else None
+                    except OSError:
+                        pass
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.5, remaining))
+                return None
+
+            try:
+                # Another spawner may have finished just before we acquired the lock.
+                reply = self._ping()
+                if reply and reply.get("ok"):
+                    return reply
+                # Drop any stale endpoint file so ping probes do not stall on a dead port.
+                try:
+                    self.endpoint.unlink()
+                except OSError:
+                    pass
+                log_path = self.endpoint.parent / "embed_server.log"
+                # Use the *configured* semantic interpreter, not sys.executable.
+                # The caller is often a different venv (the repo dev venv has a
+                # CPU-only torch), and the daemon must run where CUDA torch lives.
+                # Getting this wrong is silent: the daemon dies with
+                # "Torch not compiled with CUDA enabled" and every query falls back
+                # to in-process loading (~60s each).
+                interpreter = str(env_value("ZVEC_PYTHON", "") or sys.executable)
+                command = [
+                    interpreter,
+                    str(server_script),
+                    "--model", self.expected_model,
+                    "--device", self.device,
+                    "--embedding-dim", str(self.expected_dim),
+                    "--endpoint", str(self.endpoint),
+                    "--idle-timeout", str(int(env_value("EMBED_SERVER_IDLE", "1800"))),
+                ]
+                if self.require_local_model:
+                    command.append("--require-local-model")
+                with log_path.open("ab") as log_file:
+                    proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+                        command,
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        close_fds=True,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        | getattr(subprocess, "DETACHED_PROCESS", 0),
+                    )
+                # Hold the spawn lock until the new daemon answers or exits.
+                deadline = time.monotonic() + max(self.startup_timeout, 0.0)
+                while True:
+                    if proc.poll() is not None:
+                        reply = self._ping()
+                        return reply if (reply and reply.get("ok")) else None
+                    reply = self._ping()
+                    if reply and reply.get("ok"):
+                        return reply
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.5, remaining))
+                return None
+            except Exception:  # noqa: BLE001 - autostart is best effort only
+                return None
+            finally:
+                try:
+                    unlock(handle)
+                except OSError:
+                    pass
 
     def probe(self) -> bool:
         """Confirm the service is alive *and* matches our model/dimension.
@@ -608,16 +661,11 @@ class EmbedServerClient:
         """
         if self._verified:
             return True
-        reply = self._request({"op": "ping"})
+        if self._disabled:
+            return False
+        reply = self._ping()
         if not reply or not reply.get("ok"):
-            # Nothing listening: try to bring it up once, then wait for it.
-            self._spawn()
-            deadline = time.monotonic() + float(env_value("EMBED_SERVER_STARTUP", "60"))
-            while time.monotonic() < deadline:
-                reply = self._request({"op": "ping"})
-                if reply and reply.get("ok"):
-                    break
-                time.sleep(0.5)
+            reply = self._spawn()
         if not reply or not reply.get("ok"):
             self._disabled = True
             return False
@@ -634,26 +682,39 @@ class EmbedServerClient:
     def embed_query(self, query: str) -> list[float] | None:
         if not self.probe():
             return None
-        reply = self._request({"op": "embed_query", "query": query})
+        reply = self._request({"op": "embed_query", "query": query}, timeout=self.timeout)
         if not reply or not reply.get("ok"):
+            self._disabled = True
+            self._verified = False
             return None
         vector = reply.get("vector")
         if not isinstance(vector, list) or len(vector) != int(self.expected_dim):
+            self._disabled = True
+            self._verified = False
             return None
         return [float(item) for item in vector]
 
     def embed_documents(self, texts: list[str]) -> list[list[float]] | None:
         if not self.probe():
             return None
-        reply = self._request({"op": "embed_documents", "texts": texts})
+        reply = self._request(
+            {"op": "embed_documents", "texts": texts},
+            timeout=max(self.timeout, self.doc_timeout),
+        )
         if not reply or not reply.get("ok"):
+            self._disabled = True
+            self._verified = False
             return None
         vectors = reply.get("vectors")
         if not isinstance(vectors, list) or len(vectors) != len(texts):
+            self._disabled = True
+            self._verified = False
             return None
         result: list[list[float]] = []
         for row in vectors:
             if not isinstance(row, list) or len(row) != int(self.expected_dim):
+                self._disabled = True
+                self._verified = False
                 return None
             result.append([float(item) for item in row])
         return result

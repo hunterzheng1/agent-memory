@@ -34,11 +34,13 @@ if (-not $RuntimeRoot) {
     $RuntimeRoot = if ($env:AGENT_MEMORY_CONFIG_ROOT) { $env:AGENT_MEMORY_CONFIG_ROOT }
                    else { Join-Path $HOME '.config\agent-memory' }
 }
+$pythonExplicit = $PSBoundParameters.ContainsKey('Python') -and -not [string]::IsNullOrWhiteSpace($Python)
 if (-not $Python) {
     $Python = Join-Path $RuntimeRoot '.venv\Scripts\python.exe'
 }
 $serverScript = Join-Path $RuntimeRoot 'scripts\agent_memory_embed_server.py'
 $endpoint = Join-Path $RuntimeRoot 'run\embed.sock'
+$logFile = Join-Path $RuntimeRoot 'run\embed_server.log'
 
 function Assert-SafeTaskName([string]$Name) {
     if ([string]::IsNullOrWhiteSpace($Name)) { throw 'TaskName must not be empty.' }
@@ -50,12 +52,24 @@ function Get-ExactTask {
     Get-ScheduledTask -TaskPath $taskPath -TaskName $TaskName -ErrorAction SilentlyContinue
 }
 
+function Get-EmbedServerProcesses {
+    Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like '*agent_memory_embed_server.py*' }
+}
+
 Assert-SafeTaskName $TaskName
 
 switch ($Action) {
     'install' {
-        if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
-            throw "Runtime interpreter was not found: $Python"
+        $taskPython = $Python
+        if (-not $pythonExplicit) {
+            $pythonw = Join-Path $RuntimeRoot '.venv\Scripts\pythonw.exe'
+            if (Test-Path -LiteralPath $pythonw -PathType Leaf) {
+                $taskPython = $pythonw
+            }
+        }
+        if (-not (Test-Path -LiteralPath $taskPython -PathType Leaf)) {
+            throw "Runtime interpreter was not found: $taskPython"
         }
         if (-not (Test-Path -LiteralPath $serverScript -PathType Leaf)) {
             throw "Embedding server script was not found: $serverScript"
@@ -72,6 +86,7 @@ switch ($Action) {
             ('"{0}"' -f $serverScript),
             '--from-config',
             '--endpoint', ('"{0}"' -f $endpoint),
+            '--log-file', ('"{0}"' -f $logFile),
             '--idle-timeout', '0'
         ) -join ' '
         if ($PlanOnly) {
@@ -79,7 +94,7 @@ switch ($Action) {
                 action = 'install'
                 task_path = $taskPath
                 task_name = $TaskName
-                execute = $Python
+                execute = $taskPython
                 arguments = $arguments
                 working_directory = $RuntimeRoot
                 trigger = 'AtLogOn'
@@ -87,7 +102,7 @@ switch ($Action) {
             } | ConvertTo-Json -Compress
             exit 0
         }
-        $taskAction = New-ScheduledTaskAction -Execute $Python -Argument $arguments -WorkingDirectory $RuntimeRoot
+        $taskAction = New-ScheduledTaskAction -Execute $taskPython -Argument $arguments -WorkingDirectory $RuntimeRoot
         # AtLogOn: the daemon needs the interactive session for GPU access.
         $trigger = New-ScheduledTaskTrigger -AtLogOn
         $principal = New-ScheduledTaskPrincipal `
@@ -101,6 +116,7 @@ switch ($Action) {
             -ExecutionTimeLimit ([TimeSpan]::Zero) `
             -RestartCount 3 `
             -RestartInterval (New-TimeSpan -Minutes 2)
+        $settings.Priority = 4
         Register-ScheduledTask `
             -TaskPath $taskPath `
             -TaskName $TaskName `
@@ -123,7 +139,8 @@ switch ($Action) {
         if (Test-Path -LiteralPath $endpoint -PathType Leaf) {
             $listening = $true
         }
-        Write-Output "[OK] task_path=$taskPath task=$TaskName state=$($task.State) last_result=$($info.LastTaskResult) endpoint_file=$listening"
+        $runningCount = @(Get-EmbedServerProcesses).Count
+        Write-Output "[OK] task_path=$taskPath task=$TaskName state=$($task.State) last_result=$($info.LastTaskResult) endpoint_file=$listening running=$runningCount"
     }
     'run' {
         if (-not (Test-Path -LiteralPath $serverScript -PathType Leaf)) {
@@ -135,9 +152,11 @@ switch ($Action) {
     'stop' {
         # Kill only processes whose command line targets our server script, so a
         # stray unrelated python process is never touched.
-        $procs = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-            Where-Object { $_.CommandLine -and $_.CommandLine -like '*agent_memory_embed_server.py*' }
+        $procs = @(Get-EmbedServerProcesses)
         if (-not $procs) {
+            if (Test-Path -LiteralPath $endpoint -PathType Leaf) {
+                Remove-Item -LiteralPath $endpoint -Force -ErrorAction SilentlyContinue
+            }
             Write-Output '[OK] no running embedding server'
             exit 0
         }
@@ -148,6 +167,9 @@ switch ($Action) {
             } catch {
                 Write-Output "[WARN] stop_failed pid=$($p.ProcessId)"
             }
+        }
+        if ((@(Get-EmbedServerProcesses).Count -eq 0) -and (Test-Path -LiteralPath $endpoint -PathType Leaf)) {
+            Remove-Item -LiteralPath $endpoint -Force -ErrorAction SilentlyContinue
         }
     }
     'uninstall' {
