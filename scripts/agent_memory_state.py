@@ -339,6 +339,7 @@ def _inspect_private_file(
     *,
     required: bool,
     acl_report: dict[str, Any] | None = None,
+    check_acl: bool = True,
 ) -> list[dict[str, Any]]:
     try:
         metadata = path.lstat()
@@ -358,7 +359,7 @@ def _inspect_private_file(
                 "actual_mode": f"{actual_mode:04o}",
             }
         ]
-    if WINDOWS_ACL_SUPPORTED:
+    if check_acl and WINDOWS_ACL_SUPPORTED:
         if str(path) in _WINDOWS_ACL_PRIVATE_CACHE:
             return []
         acl = acl_report if acl_report is not None else windows_acl_report(path)
@@ -380,6 +381,7 @@ def sqlite_permission_report(
     raw_path: str | os.PathLike[str],
     *,
     require_database: bool = True,
+    check_acl: bool = True,
 ) -> dict[str, Any]:
     paths = sqlite_paths(raw_path)
     issues: list[dict[str, Any]] = []
@@ -387,7 +389,8 @@ def sqlite_permission_report(
     pending = [
         path
         for path in paths
-        if WINDOWS_ACL_SUPPORTED
+        if check_acl
+        and WINDOWS_ACL_SUPPORTED
         and str(path) not in _WINDOWS_ACL_PRIVATE_CACHE
         and (path.exists() or path.is_symlink())
     ]
@@ -398,11 +401,13 @@ def sqlite_permission_report(
                 path,
                 required=require_database and index == 0,
                 acl_report=acl_reports.get(str(path)),
+                check_acl=check_acl,
             )
         )
     # A verified private Windows DACL is an enforced boundary too, so
     # mode_enforced is True there as well; the model name says which one applied.
-    acl_verified = WINDOWS_ACL_SUPPORTED and not issues
+    # Skipping the ACL check must never be reported as an enforced boundary.
+    acl_verified = check_acl and WINDOWS_ACL_SUPPORTED and not issues
     enforced = POSIX_MODE_ENFORCED or acl_verified
     warnings: list[str] = []
     if not enforced:
@@ -540,7 +545,7 @@ def secure_sqlite_connect(
     # can never stick and would cost a PowerShell spawn on every single query.
     if not read_only and WINDOWS_ACL_SUPPORTED and str(path) not in _WINDOWS_ACL_PRIVATE_CACHE:
         harden_windows_acl(path)
-    report = sqlite_permission_report(path)
+    report = sqlite_permission_report(path, check_acl=repair_permissions)
     # A permissive DACL is repairable, not fatal: tighten it when we are allowed
     # to repair, and only refuse to open when the path shape itself is unsafe
     # (missing / symlink / not regular). Failing hard on "acl" would make every

@@ -282,6 +282,73 @@ class StatePermissionTests(unittest.TestCase):
                 secure_sqlite_connect(database, read_only=True)
             self.assertFalse(database.exists())
 
+    def test_read_only_connect_skips_windows_acl_queries(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as raw_root:
+            database = Path(raw_root).resolve() / "state.sqlite"
+            with secure_sqlite_connect(database) as writer:
+                writer.execute("CREATE TABLE sample(value TEXT)")
+                writer.execute("INSERT INTO sample VALUES ('ok')")
+                writer.commit()
+
+            state._WINDOWS_ACL_PRIVATE_CACHE.discard(str(database))
+            with (
+                mock.patch.object(
+                    state,
+                    "windows_acl_reports",
+                    wraps=state.windows_acl_reports,
+                ) as batch_mock,
+                mock.patch.object(
+                    state,
+                    "windows_acl_report",
+                    wraps=state.windows_acl_report,
+                ) as single_mock,
+            ):
+                with secure_sqlite_connect(database, read_only=True) as reader:
+                    self.assertEqual(reader.execute("SELECT value FROM sample").fetchone()[0], "ok")
+                self.assertEqual(batch_mock.call_count, 0)
+                self.assertEqual(single_mock.call_count, 0)
+
+                # Default (check_acl=True) report and writable connect still
+                # perform ACL verification/hardening on Windows.
+                state._WINDOWS_ACL_PRIVATE_CACHE.discard(str(database))
+                sqlite_permission_report(database)
+                if state.WINDOWS_ACL_SUPPORTED:
+                    self.assertGreaterEqual(batch_mock.call_count, 1)
+                state._WINDOWS_ACL_PRIVATE_CACHE.discard(str(database))
+                with secure_sqlite_connect(database) as writer:
+                    writer.execute("SELECT 1")
+                if state.WINDOWS_ACL_SUPPORTED:
+                    self.assertGreaterEqual(single_mock.call_count, 1)
+
+    def test_permission_report_without_acl_check_keeps_shape_checks_and_is_honest(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as raw_root:
+            root = Path(raw_root).resolve()
+            database = root / "state.sqlite"
+            with secure_sqlite_connect(database) as writer:
+                writer.execute("CREATE TABLE sample(value TEXT)")
+                writer.commit()
+
+            report = sqlite_permission_report(database, check_acl=False)
+            self.assertEqual(report["permission_model"], PERMISSION_MODEL)
+            if state.WINDOWS_ACL_SUPPORTED:
+                # Skipping the ACL check must never claim Windows DACL enforcement.
+                self.assertFalse(report["mode_enforced"])
+                self.assertIn("windows_acl_unverified", report["warnings"])
+            else:
+                self.assertEqual(report["mode_enforced"], POSIX_MODE_ENFORCED)
+
+            target = root / "target.sqlite"
+            with sqlite3.connect(target) as connection:
+                connection.execute("CREATE TABLE sample(value TEXT)")
+            link = root / "link.sqlite"
+            try:
+                link.symlink_to(target)
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+            symlink_report = sqlite_permission_report(link, check_acl=False)
+            self.assertFalse(symlink_report["ok"])
+            self.assertIn("symlink", [issue.get("reason") for issue in symlink_report["issues"]])
+
 
 
 @unittest.skipUnless(state.WINDOWS_ACL_SUPPORTED, "Windows DACL inspection only")

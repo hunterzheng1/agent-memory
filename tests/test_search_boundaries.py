@@ -410,6 +410,7 @@ class SearchBoundaryTests(unittest.TestCase):
             rg_timeout=5,
         )
         with (
+            mock.patch.object(search, "_embed_server_search", return_value=None),
             mock.patch.object(search, "sqlite_search", return_value=([], ["sqlite failed"])),
             mock.patch.object(search, "zvec_search", return_value=([], ["zvec failed"])),
         ):
@@ -419,6 +420,7 @@ class SearchBoundaryTests(unittest.TestCase):
         self.assertCountEqual(warnings, ["sqlite failed", "zvec failed"])
 
         with (
+            mock.patch.object(search, "_embed_server_search", return_value=None),
             mock.patch.object(search, "sqlite_search", return_value=([], ["sqlite failed"])),
             mock.patch.object(search, "zvec_search", return_value=([], [])),
         ):

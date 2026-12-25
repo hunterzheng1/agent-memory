@@ -33,8 +33,10 @@ older builds so the service still works rather than silently disappearing.
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -42,10 +44,12 @@ import socket
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 PROTOCOL_VERSION = 1
+SEARCH_CAPABILITIES = ["embed_query", "embed_documents", "search"]
 # A single request is small; refuse to buffer anything absurd so a broken or
 # hostile peer cannot make the daemon allocate without bound.
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
@@ -209,6 +213,7 @@ def handle_request(backend: EmbeddingBackend, request: dict[str, Any]) -> dict[s
             "device": backend._effective_device,
             "dim": backend.embedding_dim,
             "loaded": backend._model is not None,
+            "capabilities": list(SEARCH_CAPABILITIES),
         }
 
     if op == "stats":
@@ -219,6 +224,7 @@ def handle_request(backend: EmbeddingBackend, request: dict[str, Any]) -> dict[s
             "device": backend._effective_device,
             "dim": backend.embedding_dim,
             "loaded": backend._model is not None,
+            "capabilities": list(SEARCH_CAPABILITIES),
         }
 
     if op == "embed_query":
@@ -246,7 +252,247 @@ def handle_request(backend: EmbeddingBackend, request: dict[str, Any]) -> dict[s
     if op == "shutdown":
         return {"ok": True, "shutdown": True}
 
+    if op == "search":
+        return _handle_search(backend, request)
+
     return {"ok": False, "error": "unknown_op"}
+
+
+def _load_search_modules() -> tuple[Any, Any]:
+    """Import the search/vector modules lazily inside the daemon process."""
+    script_root = str(Path(__file__).resolve().parent)
+    if script_root not in sys.path:
+        sys.path.insert(0, script_root)
+    import agent_memory_search as search_mod  # noqa: PLC0415
+    import agent_memory_zvec_index as zvec_index_mod  # noqa: PLC0415
+
+    return search_mod, zvec_index_mod
+
+
+def _norm_scope_path(value: str) -> str:
+    return os.path.normcase(os.path.normpath(str(Path(value).expanduser().resolve())))
+
+
+def _query_zvec_once(
+    zvec_index_mod: Any,
+    collection_path: Path,
+    query_embedding: list[float],
+    topk: int,
+    lock_timeout: float = 5.0,
+) -> list[tuple[str, float]]:
+    """Run one read-only Zvec query under the cross-process lock.
+
+    ``zvec.Collection`` has no ``close()``; the native handle is released only
+    when the object is collected. Dropping the reference and forcing a GC pass
+    *inside* the lock guarantees no LOCK/file handle outlives the critical
+    section (otherwise the next writer would block or fail).
+    """
+    import zvec  # type: ignore[import-not-found]
+
+    scored: list[tuple[str, float]] = []
+    with zvec_index_mod.zvec_lock(exclusive=True, timeout=lock_timeout):
+        collection: Any = None
+        try:
+            option_cls = getattr(zvec, "CollectionOption", None)
+            if option_cls is not None:
+                collection = zvec.open(
+                    path=str(collection_path),
+                    option=option_cls(read_only=True),
+                )
+            else:
+                collection = zvec.open(path=str(collection_path))
+            results = collection.query(
+                queries=zvec.Query(field_name="embedding", vector=query_embedding),
+                topk=max(topk, 1),
+            )
+            scored = [(str(item.id), float(item.score)) for item in results]
+        finally:
+            collection = None
+            gc.collect()
+    return scored
+
+
+def _search_invalid(reason: str) -> dict[str, Any]:
+    return {"ok": False, "error": "invalid_argument", "detail": reason}
+
+
+def _handle_search(backend: EmbeddingBackend, request: dict[str, Any]) -> dict[str, Any]:
+    """Read-only search executed inside the daemon.
+
+    Never migrates the SQLite schema, never writes ``memory_search_log`` and
+    never logs the query, paths or excerpts. Only the daemon's configured
+    state DB and vector collection can be searched; clients cannot point the
+    daemon at arbitrary files.
+    """
+    query = request.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return {"ok": False, "error": "query_missing"}
+    if len(query) > MAX_TEXT_CHARS:
+        return {"ok": False, "error": "query_too_long"}
+
+    limit = request.get("limit", 5)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return _search_invalid("limit")
+    if limit < 1 or limit > 50:
+        return _search_invalid("limit")
+
+    zvec_max_distance = request.get("zvec_max_distance", 0.72)
+    if isinstance(zvec_max_distance, bool) or not isinstance(zvec_max_distance, (int, float)):
+        return _search_invalid("zvec_max_distance")
+    zvec_max_distance = float(zvec_max_distance)
+    if not math.isfinite(zvec_max_distance) or zvec_max_distance <= 0:
+        return _search_invalid("zvec_max_distance")
+
+    string_fields = (
+        "track",
+        "memory_type",
+        "project_id",
+        "current_project",
+        "as_of",
+        "user_id",
+        "agent_id",
+        "agent_scope",
+        "app_id",
+        "session_id",
+        "status",
+    )
+    values: dict[str, str] = {}
+    for field in string_fields:
+        if field in request:
+            value = request[field]
+            if not isinstance(value, str):
+                return _search_invalid(field)
+        else:
+            value = ""
+        values[field] = value
+
+    bool_fields = ("has_open_loop", "include_inactive", "include_supporting", "cross_project")
+    flags: dict[str, bool] = {}
+    for field in bool_fields:
+        if field in request:
+            value = request[field]
+            if not isinstance(value, bool):
+                return _search_invalid(field)
+        else:
+            value = False
+        flags[field] = value
+
+    if flags["cross_project"] and not values["current_project"].strip():
+        return _search_invalid("cross_project_requires_current_project")
+
+    search_mod, zvec_index_mod = _load_search_modules()
+
+    if values["as_of"]:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", values["as_of"]):
+            return _search_invalid("as_of")
+        if search_mod.parsed_date(values["as_of"]) is None:
+            return _search_invalid("as_of")
+    if values["agent_scope"] and values["agent_scope"] not in search_mod.scope_names():
+        return _search_invalid("agent_scope")
+
+    for key, expected_path in (
+        ("expected_state_db", str(search_mod.STATE_DB)),
+        ("expected_collection_path", str(zvec_index_mod.DEFAULT_COLLECTION_PATH)),
+    ):
+        if key not in request or request[key] in (None, ""):
+            continue
+        raw_expected = request[key]
+        if not isinstance(raw_expected, str):
+            return _search_invalid(key)
+        if _norm_scope_path(raw_expected) != _norm_scope_path(expected_path):
+            return {"ok": False, "error": "scope_mismatch"}
+
+    args = argparse.Namespace(
+        query=query,
+        limit=limit,
+        no_zvec=False,
+        force_rg=False,
+        no_log=True,
+        zvec_timeout=10,
+        zvec_max_distance=zvec_max_distance,
+        rg_timeout=15,
+        track=values["track"],
+        memory_type=values["memory_type"],
+        project_id=values["project_id"],
+        current_project=values["current_project"],
+        cross_project=flags["cross_project"],
+        as_of=values["as_of"],
+        user_id=values["user_id"],
+        agent_id=values["agent_id"],
+        agent_scope=values["agent_scope"],
+        app_id=values["app_id"],
+        session_id=values["session_id"],
+        status=values["status"],
+        has_open_loop=flags["has_open_loop"],
+        include_inactive=flags["include_inactive"],
+        include_supporting=flags["include_supporting"],
+    )
+
+    warnings: list[str] = []
+    sqlite_rows: list[Any] = []
+    sqlite_warnings: list[str] = []
+    embedding: Any = None
+    embed_error = ""
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        sqlite_future = executor.submit(search_mod.sqlite_search, args)
+        embed_future = executor.submit(backend.embed_query, query)
+        try:
+            sqlite_rows, sqlite_warnings = sqlite_future.result()
+        except Exception as exc:  # noqa: BLE001 - never kill the daemon
+            sqlite_rows, sqlite_warnings = [], [f"sqlite search failed: {exc}"]
+        try:
+            embedding = embed_future.result()
+        except Exception as exc:  # noqa: BLE001
+            embedding = None
+            embed_error = str(exc)
+
+    zvec_rows: list[Any] = []
+    zvec_warnings: list[str] = []
+    collection_path = zvec_index_mod.DEFAULT_COLLECTION_PATH
+    if embedding is None:
+        zvec_warnings.append(f"zvec search failed: {embed_error or 'embedding unavailable'}")
+    elif not isinstance(embedding, (list, tuple)) or len(embedding) != backend.embedding_dim:
+        zvec_warnings.append("zvec search failed: embedding_dim_mismatch")
+    elif not collection_path.exists():
+        zvec_warnings.append(f"zvec collection missing: {collection_path}")
+    else:
+        try:
+            cand_limit = search_mod.backend_candidate_limit(args)
+            topk = max(cand_limit * 12, cand_limit)
+            scored_ids = _query_zvec_once(
+                zvec_index_mod,
+                collection_path,
+                [float(value) for value in embedding],
+                topk,
+            )
+            if scored_ids:
+                with search_mod.connect(read_only=True) as conn:
+                    raw_rows = zvec_index_mod.vector_rows(conn, scored_ids, args.query)[: max(cand_limit, 1)]
+                    zvec_rows = search_mod.build_zvec_search_results(raw_rows, args, conn)
+        except Exception as exc:  # noqa: BLE001 - degrade to SQLite results
+            zvec_rows = []
+            zvec_warnings.append(f"zvec search failed: {exc}")
+
+    warnings.extend(sqlite_warnings)
+    warnings.extend(zvec_warnings)
+
+    rows = search_mod.merge_results([sqlite_rows, zvec_rows])
+    rows = [row for row in rows if search_mod.result_matches_filters(row, args)]
+    for row in rows:
+        search_mod.annotate_result_policy(row, args)
+    rows = rows[: args.limit]
+
+    sqlite_ok = bool(sqlite_rows) or not sqlite_warnings
+    zvec_ok = bool(zvec_rows) or not zvec_warnings
+    if not (sqlite_ok or zvec_ok) and not rows:
+        return {"ok": False, "error": "all_backends_failed", "warnings": warnings}
+    return {
+        "ok": True,
+        "query": query,
+        "results": [row.to_dict() for row in rows],
+        "warnings": warnings,
+    }
 
 
 def _endpoint_is_live(endpoint: Path) -> bool:
@@ -302,6 +548,12 @@ def serve(
         return 0
 
     backend.load()  # fail fast: a daemon that cannot load its model is useless
+    # Warm up the optional vector import once so the first search request does
+    # not pay its ~150 ms import cost on top of the query.
+    try:
+        import zvec  # noqa: F401, PLC0415
+    except Exception:  # noqa: BLE001 - vector search is optional
+        pass
 
     if endpoint.exists():
         endpoint.unlink()

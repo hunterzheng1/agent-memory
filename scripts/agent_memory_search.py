@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -29,6 +30,23 @@ VAULT_ROOT = resolve_config_path(env_value("ROOT", str(DEFAULT_VAULT_ROOT)))
 STATE_DB = resolve_config_path(env_value("STATE_DB", "$HOME/.config/agent-memory/state.sqlite"))
 ZVEC_SCRIPT = SCRIPT_ROOT / "agent_memory_zvec_index.py"
 ZVEC_PYTHON = env_value("ZVEC_PYTHON", sys.executable)
+
+# Fast-path search through the resident embedding service. Off unless the
+# service is enabled; any failure falls back to the local search pipeline.
+EMBED_SERVER_ENABLED = env_value("EMBED_SERVER", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+EMBED_ENDPOINT = resolve_config_path(
+    env_value("EMBED_ENDPOINT", "$HOME/.config/agent-memory/run/embed.sock")
+)
+DEFAULT_COLLECTION_PATH = resolve_config_path(
+    env_value("VECTOR_DIR", "$HOME/.config/agent-memory/zvec/memory_chunks_embeddinggemma_768")
+)
+FAST_SEARCH_TIMEOUT = float(env_value("EMBED_SERVER_SEARCH_TIMEOUT", "3.0"))
+MAX_FAST_SEARCH_RESPONSE_BYTES = 16 * 1024 * 1024
 
 if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
@@ -355,6 +373,65 @@ def command_env_offline() -> dict[str, str]:
     return env
 
 
+def build_zvec_search_results(
+    rows: list[dict[str, Any]],
+    args: argparse.Namespace,
+    conn: sqlite3.Connection,
+) -> list[SearchResult]:
+    """Convert raw Zvec rows into ranked SearchResult objects.
+
+    Shared by the CLI subprocess path and the resident embed server so both
+    produce byte-identical scores, source details and DB enrichment.
+    """
+    results: list[SearchResult] = []
+    for rank, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            continue
+        try:
+            raw_value = row.get("raw_distance", row.get("vector_score"))
+            rank_value = row.get("rank_distance", row.get("score", raw_value))
+            raw_distance = float(raw_value) if raw_value is not None else None
+            rank_distance = float(rank_value)
+        except (TypeError, ValueError):
+            continue
+        filter_distance = raw_distance if raw_distance is not None else rank_distance
+        if filter_distance > args.zvec_max_distance:
+            continue
+        semantic_quality = max(0.0, 1.0 - (filter_distance / args.zvec_max_distance))
+        source_details: dict[str, Any] = {
+            "zvec_rank": rank,
+            # Compatibility: zvec_score historically exposed the
+            # lexically adjusted distance used for ordering.  Keep
+            # that meaning while callers migrate to the explicit rank
+            # field.  Reconciliation must only use zvec_raw_distance.
+            "zvec_score": rank_distance,
+            "zvec_rank_distance": rank_distance,
+            "zvec_rank_score": rank_distance,
+            "zvec_score_semantics": "deprecated_rank_distance",
+        }
+        # Never relabel a legacy adjusted-only score as raw evidence.
+        if raw_distance is not None:
+            source_details["zvec_raw_distance"] = raw_distance
+        result = SearchResult(
+            path=str(row.get("path") or ""),
+            rel_path=str(row.get("rel_path") or ""),
+            title=str(row.get("title") or ""),
+            memory_type=str(row.get("memory_type") or ""),
+            track=str(row.get("track") or ""),
+            project_id=str(row.get("project_id") or ""),
+            verified_at=str(row.get("verified_at") or ""),
+            summary=str(row.get("summary") or ""),
+            hit=str(row.get("summary") or ""),
+            score=(0.8 / max(rank, 1)) + (semantic_quality * 2.0)
+            + coverage(args.query, " ".join(str(row.get(key) or "") for key in ("title", "rel_path", "summary")))
+            * 2.0,
+            sources={"zvec"},
+            source_details=source_details,
+        )
+        results.append(enrich_from_db(result, conn))
+    return results
+
+
 def zvec_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str]]:
     if args.no_zvec:
         return [], []
@@ -402,53 +479,8 @@ def zvec_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str]
         return [], ["zvec returned invalid result shape"]
     if not rows:
         return [], []
-    results: list[SearchResult] = []
     with connect(read_only=bool(getattr(args, "no_log", False))) as conn:
-        for rank, row in enumerate(rows, 1):
-            if not isinstance(row, dict):
-                continue
-            try:
-                raw_value = row.get("raw_distance", row.get("vector_score"))
-                rank_value = row.get("rank_distance", row.get("score", raw_value))
-                raw_distance = float(raw_value) if raw_value is not None else None
-                rank_distance = float(rank_value)
-            except (TypeError, ValueError):
-                continue
-            filter_distance = raw_distance if raw_distance is not None else rank_distance
-            if filter_distance > args.zvec_max_distance:
-                continue
-            semantic_quality = max(0.0, 1.0 - (filter_distance / args.zvec_max_distance))
-            source_details: dict[str, Any] = {
-                "zvec_rank": rank,
-                # Compatibility: zvec_score historically exposed the
-                # lexically adjusted distance used for ordering.  Keep
-                # that meaning while callers migrate to the explicit rank
-                # field.  Reconciliation must only use zvec_raw_distance.
-                "zvec_score": rank_distance,
-                "zvec_rank_distance": rank_distance,
-                "zvec_rank_score": rank_distance,
-                "zvec_score_semantics": "deprecated_rank_distance",
-            }
-            # Never relabel a legacy adjusted-only score as raw evidence.
-            if raw_distance is not None:
-                source_details["zvec_raw_distance"] = raw_distance
-            result = SearchResult(
-                path=str(row.get("path") or ""),
-                rel_path=str(row.get("rel_path") or ""),
-                title=str(row.get("title") or ""),
-                memory_type=str(row.get("memory_type") or ""),
-                track=str(row.get("track") or ""),
-                project_id=str(row.get("project_id") or ""),
-                verified_at=str(row.get("verified_at") or ""),
-                summary=str(row.get("summary") or ""),
-                hit=str(row.get("summary") or ""),
-                score=(0.8 / max(rank, 1)) + (semantic_quality * 2.0)
-                + coverage(args.query, " ".join(str(row.get(key) or "") for key in ("title", "rel_path", "summary")))
-                * 2.0,
-                sources={"zvec"},
-                source_details=source_details,
-            )
-            results.append(enrich_from_db(result, conn))
+        results = build_zvec_search_results(rows, args, conn)
     return results, []
 
 
@@ -721,8 +753,152 @@ def redact_legacy_search_logs() -> dict[str, int]:
     return {"redacted": len(rows), "remaining_raw": remaining}
 
 
+def _can_use_embed_server_search(args: argparse.Namespace) -> bool:
+    """Fast path is only for read-only CLI-equivalent searches."""
+    if not bool(getattr(args, "no_log", False)):
+        return False
+    if bool(getattr(args, "force_rg", False)):
+        return False
+    if bool(getattr(args, "no_zvec", False)):
+        return False
+    if not EMBED_SERVER_ENABLED:
+        return False
+    if os.environ.get("AGENT_MEMORY_DISABLE_FAST_SEARCH", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    # Never auto-start the daemon from the fast path; an absent endpoint falls
+    # through to the existing local zvec_search pipeline.
+    return EMBED_ENDPOINT.exists()
+
+
+def _search_result_from_dict(payload: dict[str, Any]) -> SearchResult | None:
+    try:
+        raw_sources = payload.get("sources") or []
+        if not isinstance(raw_sources, list):
+            return None
+        sources = {str(item) for item in raw_sources}
+        source_details = payload.get("source_details") or {}
+        if not isinstance(source_details, dict):
+            return None
+        raw_policy_warnings = payload.get("policy_warnings") or []
+        if not isinstance(raw_policy_warnings, list):
+            return None
+        policy_warnings = [str(item) for item in raw_policy_warnings]
+        return SearchResult(
+            path=str(payload.get("path") or ""),
+            rel_path=str(payload.get("rel_path") or ""),
+            title=str(payload.get("title") or ""),
+            memory_type=str(payload.get("memory_type") or ""),
+            track=str(payload.get("track") or ""),
+            project_id=str(payload.get("project_id") or ""),
+            status=str(payload.get("status") or ""),
+            verified_at=str(payload.get("verified_at") or ""),
+            verified_at_source=str(payload.get("verified_at_source") or ""),
+            valid_until=str(payload.get("valid_until") or ""),
+            user_id=str(payload.get("user_id") or ""),
+            agent_id=str(payload.get("agent_id") or ""),
+            agent_scope=str(payload.get("agent_scope") or "shared"),
+            app_id=str(payload.get("app_id") or ""),
+            session_id=str(payload.get("session_id") or ""),
+            has_open_loop=int(payload.get("has_open_loop") or 0),
+            summary=str(payload.get("summary") or ""),
+            hit=str(payload.get("hit") or ""),
+            score=float(payload.get("score") or 0.0),
+            sources=sources,
+            source_details=dict(source_details),
+            time_status=str(payload.get("time_status") or "unknown"),
+            scope_status=str(payload.get("scope_status") or "unspecified"),
+            policy_warnings=policy_warnings,
+            can_authorize_action=bool(payload.get("can_authorize_action", False)),
+            requires_live_verification=bool(payload.get("requires_live_verification", False)),
+            analogy_only=bool(payload.get("analogy_only", False)),
+            current_project_context=str(payload.get("current_project_context") or ""),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _embed_server_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str], bool] | None:
+    """Ask the resident embed server to run the full read-only search.
+
+    Returns ``None`` on any failure so the caller falls back to the local
+    pipeline without a visible error.
+    """
+    request = {
+        "op": "search",
+        "query": str(getattr(args, "query", "") or ""),
+        "limit": int(getattr(args, "limit", 5) or 5),
+        "zvec_max_distance": float(getattr(args, "zvec_max_distance", 0.72)),
+        "track": str(getattr(args, "track", "") or ""),
+        "memory_type": str(getattr(args, "memory_type", "") or ""),
+        "project_id": str(getattr(args, "project_id", "") or ""),
+        "current_project": str(getattr(args, "current_project", "") or ""),
+        "cross_project": bool(getattr(args, "cross_project", False)),
+        "as_of": str(getattr(args, "as_of", "") or ""),
+        "user_id": str(getattr(args, "user_id", "") or ""),
+        "agent_id": str(getattr(args, "agent_id", "") or ""),
+        "agent_scope": str(getattr(args, "agent_scope", "") or ""),
+        "app_id": str(getattr(args, "app_id", "") or ""),
+        "session_id": str(getattr(args, "session_id", "") or ""),
+        "status": str(getattr(args, "status", "") or ""),
+        "has_open_loop": bool(getattr(args, "has_open_loop", False)),
+        "include_inactive": bool(getattr(args, "include_inactive", False)),
+        "include_supporting": bool(getattr(args, "include_supporting", False)),
+        "no_log": True,
+        "expected_state_db": str(STATE_DB.resolve()),
+        "expected_collection_path": str(DEFAULT_COLLECTION_PATH.resolve()),
+    }
+    try:
+        raw_endpoint = EMBED_ENDPOINT.read_text(encoding="utf-8").strip()
+        if raw_endpoint.isdigit():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            target: Any = ("127.0.0.1", int(raw_endpoint))
+        else:
+            if not hasattr(socket, "AF_UNIX"):
+                return None
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            target = str(EMBED_ENDPOINT)
+        with sock:
+            sock.settimeout(FAST_SEARCH_TIMEOUT)
+            sock.connect(target)
+            sock.sendall(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
+            buffer = bytearray()
+            while b"\n" not in buffer:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buffer.extend(chunk)
+                if len(buffer) > MAX_FAST_SEARCH_RESPONSE_BYTES:
+                    return None
+        line = bytes(buffer).split(b"\n", 1)[0]
+        if not line:
+            return None
+        payload = json.loads(line.decode("utf-8"))
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            return None
+        raw_results = payload.get("results")
+        raw_warnings = payload.get("warnings")
+        if not isinstance(raw_results, list) or not isinstance(raw_warnings, list):
+            return None
+        results: list[SearchResult] = []
+        for item in raw_results:
+            if not isinstance(item, dict):
+                return None
+            result = _search_result_from_dict(item)
+            if result is None:
+                return None
+            results.append(result)
+        warnings = [str(item) for item in raw_warnings]
+        return results, warnings, False
+    except Exception:  # noqa: BLE001 - fast path must fail open
+        return None
+
+
 def run_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str], bool]:
     started = time.monotonic()
+    if _can_use_embed_server_search(args):
+        fast = _embed_server_search(args)
+        if fast is not None:
+            return fast
     warnings: list[str] = []
     if STATE_DB.exists() and not bool(getattr(args, "no_log", False)):
         try:
