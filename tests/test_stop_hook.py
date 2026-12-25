@@ -66,6 +66,63 @@ class StopHookProtocolTests(unittest.TestCase):
         self.assertIn("synthetic failure", payload["reason"])
         self.assertEqual(stderr.getvalue(), "")
 
+    def test_antigravity_failure_continues_with_json(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(self.module, "notify"),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            returncode = self.module.report_failure(
+                "antigravity", {"status": "error", "error": "synthetic failure"}
+            )
+
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(returncode, 0)
+        self.assertEqual(payload["decision"], "continue")
+        self.assertIn("synthetic failure", payload["reason"])
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_antigravity_continuation_active_and_cancel_are_non_blocking(self) -> None:
+        self.assertTrue(
+            self.module.stop_hook_reentry({"continuationActive": True}, "stop-hook")
+        )
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(self.module, "notify"),
+            mock.patch.object(self.module, "audit_lifecycle_failure"),
+            contextlib.redirect_stdout(stdout),
+        ):
+            returncode = self.module.handle_failure(
+                "antigravity",
+                {"status": "error", "error": "cancelled"},
+                payload={"terminationReason": "USER_CANCELED"},
+                event="stop-hook",
+                non_blocking=False,
+            )
+
+        self.assertEqual(returncode, 0)
+        self.assertEqual(stdout.getvalue(), "")
+
+    def test_kiro_failure_reports_on_stderr_without_requesting_a_block(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(self.module, "notify"),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            returncode = self.module.report_failure(
+                "kiro", {"status": "error", "error": "synthetic failure"}
+            )
+
+        # Exit 1 (not 2): Kiro forwards stderr to the agent as a hook error and
+        # never treats it as a block, so a persistent failure cannot loop a turn.
+        self.assertEqual(returncode, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("synthetic failure", stderr.getvalue())
+
     def test_codex_failure_requests_continuation(self) -> None:
         stdout = io.StringIO()
         stderr = io.StringIO()

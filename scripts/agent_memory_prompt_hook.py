@@ -26,7 +26,7 @@ SEARCH_SCRIPT = REPO_ROOT / "scripts" / "agent_memory_search.py"
 
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
-from agent_memory_host import actor_names  # noqa: E402
+from agent_memory_host import actor_names, resolve  # noqa: E402
 
 # Prompts shorter than this are continuations ("继续", "ok", "go on") that carry
 # no retrievable intent; searching on them returns noise.
@@ -41,6 +41,18 @@ def parse_args() -> argparse.Namespace:
         description="Inject relevant Agent Memory entries into the Claude prompt context."
     )
     parser.add_argument("--actor", default="claude", choices=actor_names(hook_only=True))
+    parser.add_argument(
+        "--protocol",
+        choices=("claude", "antigravity", "kiro"),
+        default=None,
+        help="Hook output protocol; defaults to the actor's configured hook_protocol.",
+    )
+    parser.add_argument(
+        "--event",
+        choices=("prompt", "session-start"),
+        default="prompt",
+        help="Hook lifecycle event ('session-start' injects vault entry info for Antigravity).",
+    )
     parser.add_argument("--limit", type=int, default=3, help="max memories injected per prompt")
     parser.add_argument(
         "--min-score",
@@ -146,28 +158,42 @@ def _seen_path(session_id: str) -> Path | None:
     return root / f"{digest}.json"
 
 
-def load_seen(session_id: str) -> set[str]:
+def load_seen_state(session_id: str) -> tuple[set[str], str]:
     path = _seen_path(session_id)
     if path is None or not path.is_file():
-        return set()
+        return set(), ""
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return set()
+        return set(), ""
     # A stale stamp from a reused session id would suppress recall forever.
     if time.time() - float(payload.get("updated", 0)) > 86400:
-        return set()
+        return set(), ""
     values = payload.get("paths")
-    return {str(v) for v in values} if isinstance(values, list) else set()
+    paths = {str(v) for v in values} if isinstance(values, list) else set()
+    last_prompt_hash = str(payload.get("last_prompt_hash") or "")
+    return paths, last_prompt_hash
 
 
-def save_seen(session_id: str, paths: set[str]) -> None:
+def load_seen(session_id: str) -> set[str]:
+    paths, _ = load_seen_state(session_id)
+    return paths
+
+
+def save_seen(session_id: str, paths: set[str], last_prompt_hash: str = "") -> None:
     path = _seen_path(session_id)
     if path is None:
         return
     try:
         path.write_text(
-            json.dumps({"updated": time.time(), "paths": sorted(paths)}, ensure_ascii=False),
+            json.dumps(
+                {
+                    "updated": time.time(),
+                    "paths": sorted(paths),
+                    "last_prompt_hash": last_prompt_hash,
+                },
+                ensure_ascii=False,
+            ),
             encoding="utf-8",
         )
     except OSError:
@@ -255,11 +281,71 @@ def render(entries: list[dict], max_chars: int) -> str:
     return text
 
 
+def _resolve_protocol(args: argparse.Namespace) -> str:
+    if args.protocol:
+        return args.protocol
+    host_proto = resolve(args.actor, env={}).hook_protocol
+    return host_proto if host_proto in {"antigravity", "kiro"} else "claude"
+
+
+def _emit_context(protocol: str, text: str) -> None:
+    if protocol == "kiro":
+        # Kiro injects the stdout of SessionStart/UserPromptSubmit hooks into
+        # model context as plain text and documents no JSON envelope for
+        # these triggers, so JSON would reach the model as literal braces.
+        sys.stdout.write(text + "\n")
+        return
+    if protocol == "antigravity":
+        payload: dict[str, object] = {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": text,
+                    }
+                }
+            ]
+        }
+    else:
+        payload = {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": text,
+            }
+        }
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def _session_start_message(session_id: str, actor: str) -> str:
+    try:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from agent_memory_env import env_value, resolve_config_path  # noqa: PLC0415
+
+        vault_root = str(resolve_config_path(env_value("ROOT", str(REPO_ROOT / "templates" / "vault")))).replace("\\", "/")
+    except Exception:
+        vault_root = str(REPO_ROOT / "templates" / "vault").replace("\\", "/")
+    sid_note = f"，session_id: {session_id}" if session_id else ""
+    return (
+        f"Agent Memory Vault 已接入（vault: {vault_root}，actor: {actor}{sid_note}）。"
+        f"遇到既有项目、路径、历史结论或较长任务时，按 {vault_root}/AGENTS.md 与 INDEX.md 检索和读写；"
+        "写入正式记忆后记得 claim，并在结束前执行 closeout。"
+    )
+
+
 def main() -> int:
     args = parse_args()
+    protocol = _resolve_protocol(args)
     payload = read_payload()
-    prompt = str(payload.get("prompt") or "").strip()
-    session_id = str(payload.get("session_id") or "").strip()
+    session_id = resolve(args.actor, payload=payload).session_id
+
+    if args.event == "session-start":
+        heartbeat(session_id, "session-start", 1, 0, args.actor)
+        _emit_context(protocol, _session_start_message(session_id, args.actor))
+        return 0
+
+    prompt = str(payload.get("prompt") or payload.get("lastUserInput") or "").strip()
+    if not prompt and protocol == "kiro":
+        # The Kiro IDE documents the prompt only as the USER_PROMPT variable.
+        prompt = os.environ.get("USER_PROMPT", "").strip()
     if not prompt or should_skip(prompt):
         heartbeat(session_id, "skipped", 0, len(prompt), args.actor)
         return 0
@@ -267,11 +353,24 @@ def main() -> int:
         heartbeat(session_id, "no-search-script", 0, len(prompt), args.actor)
         return 0
 
+    prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
+    if args.no_dedupe:
+        seen: set[str] = set()
+        last_prompt_hash = ""
+    else:
+        seen, last_prompt_hash = load_seen_state(session_id)
+        # PreInvocation fires before every model step in a turn; skip repeat
+        # searches for the same user prompt within the same session.
+        if protocol == "antigravity" and last_prompt_hash == prompt_hash:
+            heartbeat(session_id, "same-prompt-skipped", 0, len(prompt), args.actor)
+            return 0
+
     entries = search(prompt, args)
     if not entries:
+        if not args.no_dedupe and protocol == "antigravity":
+            save_seen(session_id, seen, prompt_hash)
         heartbeat(session_id, "no-results", 0, len(prompt), args.actor)
         return 0
-    seen = set() if args.no_dedupe else load_seen(session_id)
 
     selected: list[dict] = []
     for entry in entries:
@@ -291,24 +390,15 @@ def main() -> int:
             break
 
     if not selected:
+        if not args.no_dedupe and protocol == "antigravity":
+            save_seen(session_id, seen, prompt_hash)
         heartbeat(session_id, "below-threshold-or-seen", 0, len(prompt), args.actor)
         return 0
     if not args.no_dedupe:
-        save_seen(session_id, seen)
+        save_seen(session_id, seen, prompt_hash)
     heartbeat(session_id, "injected", len(selected), len(prompt), args.actor)
 
-    sys.stdout.write(
-        json.dumps(
-            {
-                "hookSpecificOutput": {
-                    "hookEventName": "UserPromptSubmit",
-                    "additionalContext": render(selected, args.max_chars),
-                }
-            },
-            ensure_ascii=False,
-        )
-        + "\n"
-    )
+    _emit_context(protocol, render(selected, args.max_chars))
     return 0
 
 

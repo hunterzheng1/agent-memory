@@ -36,6 +36,8 @@ class HostRegistryTests(unittest.TestCase):
                 "zcode",
                 "qoder",
                 "workbuddy",
+                "antigravity",
+                "kiro",
                 "human",
                 "migration",
                 "test",
@@ -43,11 +45,11 @@ class HostRegistryTests(unittest.TestCase):
         )
         self.assertEqual(
             host.actor_names(hook_only=True),
-            ("codex", "claude", "codebuddy", "zcode", "workbuddy"),
+            ("codex", "claude", "codebuddy", "zcode", "workbuddy", "antigravity", "kiro"),
         )
         self.assertEqual(
             host.scope_names(),
-            ("shared", "codex", "claude", "codebuddy", "cursor", "pi", "zcode", "qoder", "workbuddy"),
+            ("shared", "codex", "claude", "codebuddy", "cursor", "pi", "zcode", "qoder", "workbuddy", "antigravity", "kiro"),
         )
         self.assertNotIn("shared", host.actor_names())
         self.assertEqual(
@@ -66,6 +68,8 @@ class HostRegistryTests(unittest.TestCase):
             "zcode": ("zcode", "claude"),
             "qoder": ("qoder", ""),
             "workbuddy": ("workbuddy", "claude"),
+            "antigravity": ("antigravity", "antigravity"),
+            "kiro": ("kiro", "kiro"),
             "human": ("", ""),
             "migration": ("", ""),
             "test": ("", ""),
@@ -300,6 +304,36 @@ class HostRegistryTests(unittest.TestCase):
         # WorkBuddy hook payloads are Claude-shaped, so the stop hook reuses the
         # claude protocol parser.
         self.assertEqual(native.hook_protocol, "claude")
+
+    def test_kiro_reads_native_session_and_uses_kiro_protocol(self) -> None:
+        host = load_host()
+        inherited = host.resolve(
+            "kiro",
+            env={
+                "CLAUDE_SESSION_ID": "claude-session",
+                "CODEBUDDY_SESSION_ID": "codebuddy-session",
+                "CODEX_THREAD_ID": "codex-thread",
+                "PI_SESSION_ID": "pi-session",
+            },
+        )
+        native = host.resolve(
+            "kiro",
+            env={"AGENT_MEMORY_SESSION_ID": " ", "KIRO_SESSION_ID": " sess_kiro-native "},
+        )
+        from_payload = host.resolve(
+            "kiro",
+            payload={"session_id": "sess_from-hook"},
+            env={"KIRO_SESSION_ID": "sess_from-env"},
+        )
+
+        # Other hosts' session variables must never leak into Kiro attribution.
+        self.assertEqual(inherited.session_id, "")
+        self.assertEqual(native.session_id, "sess_kiro-native")
+        # Kiro sends session_id on every hook payload; it outranks the env.
+        self.assertEqual(from_payload.session_id, "sess_from-hook")
+        self.assertEqual(native.search_scope, "kiro")
+        # Kiro hooks inject plain-text stdout, so they need their own protocol.
+        self.assertEqual(native.hook_protocol, "kiro")
 
     def test_unknown_and_legacy_actor_names_are_rejected(self) -> None:
         host = load_host()

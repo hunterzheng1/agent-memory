@@ -45,7 +45,7 @@ def parse_args() -> argparse.Namespace:
         description="Stop hook for Agent Memory shared by Claude Code, Codex, and CodeBuddy."
     )
     parser.add_argument("--actor", choices=actor_names(hook_only=True), default="codex")
-    parser.add_argument("--protocol", choices=("codex", "claude"), default=None)
+    parser.add_argument("--protocol", choices=("codex", "claude", "antigravity", "kiro"), default=None)
     parser.add_argument(
         "--event",
         choices=("stop-hook", "session-end"),
@@ -589,6 +589,15 @@ def report_failure(protocol: str, result: dict[str, Any], *, non_blocking: bool 
     if protocol == "claude":
         print(json.dumps({"decision": "block", "reason": "Memory closeout failed: " + reason}, ensure_ascii=False))
         return 0
+    if protocol == "antigravity":
+        print(json.dumps({"decision": "continue", "reason": "Memory closeout failed: " + reason}, ensure_ascii=False))
+        return 0
+    if protocol == "kiro":
+        # Kiro forwards stderr of a non-zero Stop hook to the agent as a hook
+        # error without treating it as a block request, so a persistent
+        # closeout failure cannot trap the turn in a retry loop.
+        print("Memory closeout failed: " + reason, file=sys.stderr)
+        return 1
     print(
         "Shared memory closeout did not finish. Continue this turn, resolve the issue below, "
         "and run closeout again: " + reason,
@@ -598,9 +607,23 @@ def report_failure(protocol: str, result: dict[str, Any], *, non_blocking: bool 
 
 
 def stop_hook_reentry(payload: dict[str, object], event: str) -> bool:
-    """Claude-compatible hosts mark a repeated Stop after continuation was requested."""
+    """Hosts mark a repeated Stop after continuation was requested."""
 
-    return event == "stop-hook" and payload.get("stop_hook_active") is True
+    return event == "stop-hook" and (
+        payload.get("stop_hook_active") is True
+        or payload.get("continuationActive") is True
+    )
+
+
+def _terminal_stop_reason(payload: dict[str, object]) -> bool:
+    """Do not block Stop when the host already stopped due to cancel/error/limit."""
+    return str(payload.get("terminationReason") or "") in {
+        "USER_CANCELED",
+        "ERROR",
+        "MAX_INVOCATIONS",
+        "MAX_FORCED_INVOCATIONS",
+        "MAX_TOKEN_BUDGET_EXCEEDED",
+    }
 
 
 def handle_failure(
@@ -620,7 +643,12 @@ def handle_failure(
     return report_failure(
         protocol,
         result,
-        non_blocking=non_blocking or event == "session-end" or stop_hook_reentry(payload, event),
+        non_blocking=(
+            non_blocking
+            or event == "session-end"
+            or stop_hook_reentry(payload, event)
+            or _terminal_stop_reason(payload)
+        ),
     )
 
 

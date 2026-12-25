@@ -83,6 +83,24 @@ _REGISTRY: Mapping[str, _HostPolicy] = MappingProxyType(
             search_scope="workbuddy",
             hook_protocol="claude",
         ),
+        # Antigravity (AGY) sends camelCase conversationId in every hook payload
+        # on stdin and uses its own hooks.json lifecycle protocol (SessionStart,
+        # PreInvocation, Stop).
+        "antigravity": _HostPolicy(
+            session_env=("AGENT_MEMORY_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID"),
+            search_scope="antigravity",
+            hook_protocol="antigravity",
+        ),
+        # Kiro (CLI V3 / IDE) puts session_id in every hook payload on stdin and
+        # also exports KIRO_SESSION_ID to the agent's shell. Its hooks differ
+        # from Claude's: stdout of SessionStart/UserPromptSubmit is injected as
+        # plain text (no hookSpecificOutput JSON), and a non-zero Stop exit
+        # reports stderr to the agent instead of requesting a block.
+        "kiro": _HostPolicy(
+            session_env=("AGENT_MEMORY_SESSION_ID", "KIRO_SESSION_ID"),
+            search_scope="kiro",
+            hook_protocol="kiro",
+        ),
         "human": _HostPolicy(session_env=_GENERIC_SESSION_ENV, search_scope="", hook_protocol=""),
         "migration": _HostPolicy(session_env=_GENERIC_SESSION_ENV, search_scope="", hook_protocol=""),
         "test": _HostPolicy(session_env=_GENERIC_SESSION_ENV, search_scope="", hook_protocol=""),

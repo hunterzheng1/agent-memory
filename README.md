@@ -1,6 +1,6 @@
 # Agent Memory Vault：多 Agent 共享的长期记忆库
 
-这是一个可由 Claude Code、Codex、CodeBuddy Code CLI、Cursor、Pi、ZCode、Qoder 与 WorkBuddy（昆仑小智）共用的长期记忆库模板。它把普通 Markdown 文件作为唯一长期事实源，用 SQLite 建全库索引，并用少量固定字段支持按用户、Agent、项目、应用、会话和记忆类型过滤。需要语义检索时，也可以额外启用本地 EmbeddingGemma + Zvec 向量旁路。
+这是一个可由 Claude Code、Codex、CodeBuddy Code CLI、Cursor、Pi、ZCode、Qoder、WorkBuddy（昆仑小智）与 Kiro 共用的长期记忆库模板。它把普通 Markdown 文件作为唯一长期事实源，用 SQLite 建全库索引，并用少量固定字段支持按用户、Agent、项目、应用、会话和记忆类型过滤。需要语义检索时，也可以额外启用本地 EmbeddingGemma + Zvec 向量旁路。
 
 这个仓库只包含模板、脚本和假示例，不应该包含你的真实记忆、真实路径、API key、私人项目名或聊天原文。
 
@@ -66,6 +66,9 @@ scripts/
   install-workbuddy-hooks.ps1
                           # 幂等合并 WorkBuddy（昆仑小智）的 UserPromptSubmit/Stop/SessionEnd
                           # 写入 ~/.kunlunxiaozhi/settings.json；原生会话 ID，无需 SessionStart 桥
+  install-kiro-hooks.ps1
+                          # 写入 Kiro 全局 hook（~/.kiro/hooks/agent-memory.json）和三个启动脚本
+                          # 原生 KIRO_SESSION_ID，stdout 纯文本注入，Stop 失败只报 stderr 不阻断
   install-pi-extension.ps1
                           # 幂等安装 Pi 的 TS 扩展（Pi 无 JSON hook 配置，宿主接入靠扩展）
                           # 从 templates/pi/ 复制到 ~/.pi/agent/extensions/；默认不覆盖本地改过的副本
@@ -117,10 +120,11 @@ cp config/agent-memory.example.toml "$HOME/.config/agent-memory/config/agent-mem
 - Codex 的 `AGENTS.md` 指向 vault 规则。
 - Claude Code 的 `CLAUDE.md` 使用 `@/absolute/path/to/AGENTS.md` 导入同一规则。
 - CodeBuddy 的 `CODEBUDDY.md` 指向同一 vault 规则；Bash 原生提供 `CODEBUDDY_SESSION_ID`。
+- Kiro（CLI V3）读取全局 steering `~/.kiro/steering/agent-memory.md`，原生提供 `KIRO_SESSION_ID`，每个 hook 载荷也带 `session_id`；hook 用 `install-kiro-hooks.ps1` 写入 `~/.kiro/hooks/agent-memory.json`（SessionStart 提示会话 ID、UserPromptSubmit 召回、Stop 自动收尾）。Kiro 把这些 hook 的 stdout 当纯文本注入上下文，所以 `kiro` 协议输出文本而不是 JSON。
 - WorkBuddy（昆仑小智）同样读取 `CODEBUDDY.md`，配置根是 `~/.kunlunxiaozhi`（与 CodeBuddy CLI 的 `~/.codebuddy` 分离），也原生提供 `CODEBUDDY_SESSION_ID`；hook 用 `install-workbuddy-hooks.ps1` 合并。
 - Cursor 使用项目规则或 [Cursor User Rule](docs/cursor-user-rule.md)，并通过 `--actor cursor` 进入同一检索 scope。Cursor 当前没有 Stop Hook 协议，写入时需显式设置 `AGENT_MEMORY_SESSION_ID` 或传入 `--session-id`。
 - Claude Code 原生 auto-memory 不要指向正式 vault；推荐关闭，或只把它当作非正式草稿层。
-- 通过 `memoryctl --actor codex|claude|codebuddy|cursor|pi|zcode|qoder|workbuddy` 使用同一搜索和 closeout。
+- 通过 `memoryctl --actor codex|claude|codebuddy|cursor|pi|zcode|qoder|workbuddy|kiro` 使用同一搜索和 closeout。
 
 ```bash
 python3 scripts/memoryctl --actor claude search "项目状态" --limit 5
@@ -134,7 +138,7 @@ python3 scripts/memoryctl --actor codex claim --file "/absolute/path/to/changed-
 python3 scripts/memoryctl --actor claude closeout
 ```
 
-写完正式记忆后先 `claim`。认领记录保存在 SQLite，只存 session ID 的哈希；Agent 会话内的 closeout 和 Stop Hook 只处理本会话认领的文件，其他会话的脏文件明确排除。当前会话没有有效认领，但所有待处理文件都能证明属于其他活跃会话时，Stop Hook 保持静默；真正未认领、同一 actor 无法确定会话或证据不完整时仍会阻止静默结束。成功 closeout 还会记录每个文件的内容哈希，只有具备这份完成证据的历史文件才允许 Git 观察基线跨过。普通事实默认 `agent_scope: shared`；只有宿主特有经验才标为 `codex`、`claude`、`codebuddy`、`cursor`、`pi`、`zcode`、`qoder` 或 `workbuddy`。
+写完正式记忆后先 `claim`。认领记录保存在 SQLite，只存 session ID 的哈希；Agent 会话内的 closeout 和 Stop Hook 只处理本会话认领的文件，其他会话的脏文件明确排除。当前会话没有有效认领，但所有待处理文件都能证明属于其他活跃会话时，Stop Hook 保持静默；真正未认领、同一 actor 无法确定会话或证据不完整时仍会阻止静默结束。成功 closeout 还会记录每个文件的内容哈希，只有具备这份完成证据的历史文件才允许 Git 观察基线跨过。普通事实默认 `agent_scope: shared`；只有宿主特有经验才标为 `codex`、`claude`、`codebuddy`、`cursor`、`pi`、`zcode`、`qoder`、`workbuddy` 或 `kiro`。
 
 异常退出可能留下旧认领。Stop Hook 不会继续信任超过 24 小时的认领，Doctor 会把它列为警告。清理时先预览，再显式应用；这只把 SQLite 账本状态改为 `expired`，不会删除或改写 Markdown：
 
