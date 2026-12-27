@@ -22,6 +22,19 @@ ask_before_skill_promotion = true
 run_sqlite_index_after_closeout = true
 run_audit_after_interval_days = 7
 commit_scoped_memory_files = true
+# Push the closeout commit to the configured Git remote. Off by default so
+# offline or local-only vaults keep working unchanged.
+auto_push = false
+
+[sync]
+# SessionStart auto-pull and cross-machine sync settings. Disabled by default.
+auto_pull = false
+remote = "origin"
+branch = ""
+# Minimum seconds between automatic pull attempts (0 disables throttling).
+pull_min_interval_seconds = 60
+# Timeout in seconds for each Git network operation.
+timeout_seconds = 15
 
 [safety]
 # What the prewrite gate does with source_class = local_verified

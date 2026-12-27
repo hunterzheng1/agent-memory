@@ -80,6 +80,37 @@ def heartbeat(session_id: str, outcome: str) -> None:
         return
 
 
+def _auto_pull_at_session_start() -> str:
+    try:
+        scripts_root = Path(__file__).resolve().parents[1] / "scripts"
+        if str(scripts_root) not in sys.path:
+            sys.path.insert(0, str(scripts_root))
+        from agent_memory_sync import (
+            is_auto_pull_enabled,
+            pull_vault,
+            resolve_sync_roots,
+            sync_timeout_seconds,
+        )
+
+        if not is_auto_pull_enabled():
+            return ""
+        repo_root, vault_root, config_root = resolve_sync_roots(
+            Path(__file__).resolve().parents[1] / "templates" / "vault"
+        )
+        result = pull_vault(
+            repo_root,
+            vault_root,
+            config_root,
+            timeout=min(sync_timeout_seconds(), 6),
+        )
+        if result.get("updated"):
+            count = len(result.get("pulled_files") or [])
+            return f"（已同步远端记忆更新 {count} 项）"
+    except Exception:
+        return ""
+    return ""
+
+
 def main() -> int:
     args = parse_args()
     payload = read_payload()
@@ -95,6 +126,7 @@ def main() -> int:
         f"请传 `--session-id {session_id}`（actor 用 zcode）。"
         "读取/写入规则见 E:\\Agent Memory\\AGENTS.md。"
     )
+    context += _auto_pull_at_session_start()
     sys.stdout.write(
         json.dumps(
             {

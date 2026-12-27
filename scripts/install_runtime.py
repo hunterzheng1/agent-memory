@@ -61,6 +61,7 @@ CORE_FILES = (
     "agent_memory_session_hook.py",
     "agent_memory_state.py",
     "agent_memory_stop_hook.py",
+    "agent_memory_sync.py",
     "agent_memory_zvec_index.py",
     "audit-task.ps1",
     "bootstrap.py",

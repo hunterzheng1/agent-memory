@@ -89,6 +89,7 @@ REQUIRED_LOCAL_FILES = [
     SCRIPT_ROOT / "agent_memory_session_hook.py",
     SCRIPT_ROOT / "agent_memory_state.py",
     SCRIPT_ROOT / "agent_memory_stop_hook.py",
+    SCRIPT_ROOT / "agent_memory_sync.py",
     SCRIPT_ROOT / "agent_memory_env.py",
     SCRIPT_ROOT / "audit-task.ps1",
     SCRIPT_ROOT / "install-codex-hook.ps1",

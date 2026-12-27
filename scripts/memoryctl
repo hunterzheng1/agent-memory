@@ -30,6 +30,7 @@ COMMANDS = {
     "decision-outcomes": SCRIPT_ROOT / "agent_memory_decision_outcomes.py",
     "policy-benchmark": SCRIPT_ROOT / "agent_memory_policy_benchmark.py",
     "intent": SCRIPT_ROOT / "agent_memory_intent.py",
+    "sync": SCRIPT_ROOT / "agent_memory_sync.py",
 }
 
 def parse_args() -> argparse.Namespace:

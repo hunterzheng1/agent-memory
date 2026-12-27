@@ -33,6 +33,11 @@ from agent_memory_claim import (
 )
 from agent_memory_safety import KNOWLEDGE_KINDS, SOURCE_CLASSES, assess_source, record_assessment
 from agent_memory_state import secure_append_text, secure_sqlite_connect
+from agent_memory_sync import (
+    is_auto_push_enabled,
+    push_vault,
+    rebind_observations,
+)
 import agent_memory_intent as write_intent
 
 
@@ -2007,6 +2012,54 @@ def run_closeout(args: argparse.Namespace) -> dict[str, Any]:
             completed = complete_claim_paths(args.session_id, args.actor, process_files)
             claim_step = {"ok": True, "skipped": False, "detail": f"completed={completed}"}
 
+    push_step: dict[str, Any] = {"ok": True, "skipped": True, "detail": "auto_push_disabled"}
+    if args.dry_run:
+        push_step = {"ok": True, "skipped": True, "detail": "skipped_due_to_dry_run"}
+    elif status != "ok":
+        push_step = {"ok": True, "skipped": True, "detail": "skipped_due_to_error"}
+    elif args.no_push:
+        push_step = {"ok": True, "skipped": True, "detail": "no_push"}
+    elif args.push or is_auto_push_enabled():
+        has_commit = bool(commit_step.get("ok") and commit_step.get("commit"))
+        if has_commit or args.push:
+            try:
+                push_step = push_vault(
+                    REPO_ROOT,
+                    VAULT_ROOT,
+                    CONFIG_ROOT,
+                    state_db=STATE_DB,
+                )
+            except Exception as exc:  # push must never break local closeout
+                push_step = {"ok": False, "skipped": False, "detail": str(exc)}
+            if not push_step.get("ok"):
+                info.append(
+                    "push failed (local closeout preserved): "
+                    f"{str(push_step.get('stderr') or push_step.get('detail') or '').strip()[:300]}"
+                )
+            if push_step.get("rebased"):
+                rebased_head = str(push_step.get("head_after") or "").strip()
+                if not rebased_head:
+                    fallback_head, _fallback_warnings = current_git_head()
+                    rebased_head = fallback_head.strip()
+                pulled_paths = [
+                    Path(item)
+                    for item in (push_step.get("pulled_files") or [])
+                    if isinstance(item, str)
+                ]
+                if rebased_head:
+                    rebind_observations(
+                        REPO_ROOT,
+                        VAULT_ROOT,
+                        CONFIG_ROOT,
+                        [*process_files, *pulled_paths],
+                        commit=rebased_head,
+                        session_id=args.session_id,
+                        actor=args.actor,
+                        state_db=STATE_DB,
+                    )
+        else:
+            push_step = {"ok": True, "skipped": True, "detail": "no_commit"}
+
     git_head_after, after_warnings = current_git_head()
     warnings.extend(after_warnings)
     dirty_paths = {entry.path for entry in git_entries}
@@ -2019,8 +2072,16 @@ def run_closeout(args: argparse.Namespace) -> dict[str, Any]:
         and not deleted_entries and not unclaimed_history and bool(git_head_before)
         and (not dirty_paths or bool(commit_step.get("commit")) or commit_step.get("detail") == "nothing_staged")
     )
+    rebased_head = (
+        str(push_step.get("head_after") or "").strip()
+        if push_step.get("rebased")
+        else ""
+    )
     would_observe_through = (
-        str(commit_step.get("commit")) if can_advance_baseline and commit_step.get("commit")
+        rebased_head
+        if can_advance_baseline and rebased_head
+        else str(commit_step.get("commit"))
+        if can_advance_baseline and commit_step.get("commit")
         else (git_head_before if can_advance_baseline else previous_observed_head)
     )
     git_observed_through = previous_observed_head if args.dry_run else would_observe_through
@@ -2064,6 +2125,7 @@ def run_closeout(args: argparse.Namespace) -> dict[str, Any]:
             "write_intents": short_step(intent_step),
             "observations": short_step(observation_step),
             "claims": short_step(claim_step),
+            "push": short_step(push_step),
         },
         "commit": commit_step.get("commit", "skipped"),
         "status": status,
@@ -2138,6 +2200,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
     parser.add_argument("--dry-run", action="store_true", help="Inspect only; do not refresh indexes, write logs, or commit.")
     parser.add_argument("--commit", action="store_true", help="After successful closeout, commit only processed memory files.")
+    parser.add_argument("--push", action="store_true", help="After a successful commit, push to the configured Git remote.")
+    parser.add_argument("--no-push", action="store_true", help="Skip push even when auto_push is enabled.")
     parser.add_argument("--commit-warnings", action="store_true", help="Allow commit when non-blocking warnings exist.")
     parser.add_argument("--message", default="", help="Custom scoped commit message.")
     parser.add_argument(

@@ -40,7 +40,35 @@ def main() -> int:
     except OSError as exc:
         print(f"agent memory session bridge failed: {exc}", file=sys.stderr)
         return 1
+    _auto_pull_at_session_start()
     return 0
+
+
+def _auto_pull_at_session_start() -> None:
+    try:
+        scripts_root = Path(__file__).resolve().parents[1] / "scripts"
+        if str(scripts_root) not in sys.path:
+            sys.path.insert(0, str(scripts_root))
+        from agent_memory_sync import (
+            is_auto_pull_enabled,
+            pull_vault,
+            resolve_sync_roots,
+            sync_timeout_seconds,
+        )
+
+        if not is_auto_pull_enabled():
+            return
+        repo_root, vault_root, config_root = resolve_sync_roots(
+            Path(__file__).resolve().parents[1] / "templates" / "vault"
+        )
+        pull_vault(
+            repo_root,
+            vault_root,
+            config_root,
+            timeout=min(sync_timeout_seconds(), 6),
+        )
+    except Exception:
+        return
 
 
 if __name__ == "__main__":

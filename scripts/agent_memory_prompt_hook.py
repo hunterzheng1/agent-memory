@@ -331,6 +331,33 @@ def _session_start_message(session_id: str, actor: str) -> str:
     )
 
 
+def _auto_pull_at_session_start() -> str:
+    """Fail-open SessionStart pull; returns a short note when new commits arrived."""
+    try:
+        from agent_memory_sync import (
+            is_auto_pull_enabled,
+            pull_vault,
+            resolve_sync_roots,
+            sync_timeout_seconds,
+        )
+
+        if not is_auto_pull_enabled():
+            return ""
+        repo_root, vault_root, config_root = resolve_sync_roots(REPO_ROOT / "templates" / "vault")
+        result = pull_vault(
+            repo_root,
+            vault_root,
+            config_root,
+            timeout=min(sync_timeout_seconds(), 6),
+        )
+        if result.get("updated"):
+            count = len(result.get("pulled_files") or [])
+            return f"（已同步远端记忆更新 {count} 项）"
+    except Exception:
+        return ""
+    return ""
+
+
 def main() -> int:
     args = parse_args()
     protocol = _resolve_protocol(args)
@@ -339,7 +366,9 @@ def main() -> int:
 
     if args.event == "session-start":
         heartbeat(session_id, "session-start", 1, 0, args.actor)
-        _emit_context(protocol, _session_start_message(session_id, args.actor))
+        message = _session_start_message(session_id, args.actor)
+        message += _auto_pull_at_session_start()
+        _emit_context(protocol, message)
         return 0
 
     prompt = str(payload.get("prompt") or payload.get("lastUserInput") or "").strip()

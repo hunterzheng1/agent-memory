@@ -83,6 +83,14 @@ CONFIG_KEYS: dict[str, tuple[str, ...]] = {
     "EMBED_SERVER": ("semantic_retrieval", "embed_server"),
     "EMBED_ENDPOINT": ("semantic_retrieval", "embed_endpoint"),
     "EMBED_AUTOSTART": ("semantic_retrieval", "embed_autostart"),
+    # Cross-machine Git sync. Disabled by default so existing installs keep
+    # their offline behavior until explicitly opted in.
+    "AUTO_PUSH": ("closeout", "auto_push"),
+    "AUTO_PULL": ("sync", "auto_pull"),
+    "SYNC_REMOTE": ("sync", "remote"),
+    "SYNC_BRANCH": ("sync", "branch"),
+    "SYNC_PULL_MIN_INTERVAL_SECONDS": ("sync", "pull_min_interval_seconds"),
+    "SYNC_TIMEOUT_SECONDS": ("sync", "timeout_seconds"),
 }
 
 
